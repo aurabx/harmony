@@ -12,12 +12,24 @@ use std::net::SocketAddr;
 /// deepest encoding undone, because the last pass must show no change.
 const MAX_DECODE_PASSES: usize = 4;
 
-/// Decode `path` until it stops changing. Returns `None` when it is still
-/// changing after [`MAX_DECODE_PASSES`].
+/// Unicode characters that some upstreams fold to a dot, a dot pair or a slash.
+const DOT_AND_SLASH_LOOKALIKES: [(char, &str); 7] = [
+    ('\u{ff0e}', "."),
+    ('\u{2024}', "."),
+    ('\u{fe52}', "."),
+    ('\u{2025}', ".."),
+    ('\u{ff0f}', "/"),
+    ('\u{2215}', "/"),
+    ('\u{ff3c}', "\\"),
+];
+
+/// Decode `path` until it stops changing. Returns `None` for a path that must be
+/// treated as hostile: one still changing after [`MAX_DECODE_PASSES`], one that
+/// holds a `%u` escape, or one that decodes to invalid UTF-8.
 ///
 /// Tab, CR and LF go first, because the URL parser removes them and they could
-/// otherwise split an escape. Overlong UTF-8 and `%u` escapes are mapped by hand,
-/// because a standard decode does not produce a dot or slash from them.
+/// otherwise split an escape. The UTF-8 rule covers every overlong encoding of a
+/// dot or slash, so they need no list of their own.
 fn fully_decoded_path(path: &str) -> Option<String> {
     let mut current = path.to_string();
     for _ in 0..MAX_DECODE_PASSES {
@@ -25,17 +37,18 @@ fn fully_decoded_path(path: &str) -> Option<String> {
             .chars()
             .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
             .collect::<String>()
-            .to_ascii_lowercase()
-            .replace("%c0%ae", ".")
-            .replace("%c0%af", "/")
-            .replace("%c1%9c", "\\")
-            .replace("%u002e", ".")
-            .replace("%u002f", "/")
-            .replace("%u005c", "\\");
+            .to_ascii_lowercase();
+        if cleaned.contains("%u") {
+            return None;
+        }
         let decoded =
-            String::from_utf8_lossy(&urlencoding::decode_binary(cleaned.as_bytes())).into_owned();
+            String::from_utf8(urlencoding::decode_binary(cleaned.as_bytes()).into_owned()).ok()?;
         if decoded == current {
-            return Some(decoded.replace('\u{ff0e}', ".").replace('\u{ff0f}', "/"));
+            return Some(
+                DOT_AND_SLASH_LOOKALIKES
+                    .iter()
+                    .fold(decoded, |text, (from, to)| text.replace(*from, to)),
+            );
         }
         current = decoded;
     }
@@ -299,6 +312,13 @@ mod tests {
             "/x/%u002e%u002e/y",
             "/x/%ef%bc%8e%ef%bc%8e/y",
             "/x/%2525252525252e%2e/y",
+            "/x/%e0%80%ae%e0%80%ae/y",
+            "/x/%f0%80%80%ae./y",
+            "/x/%ff/y",
+            "/x/%u0041/y",
+            "/x/%e2%80%a5/y",
+            "/x/%ef%bc%bcadmin/..",
+            "/x/\u{ff0e}\u{ff0e}/y",
         ] {
             assert!(has_dot_segment(path), "{:?}", path);
         }
@@ -318,6 +338,8 @@ mod tests {
             "/studies/1.2.840.10008/frames/1,2,3",
             "/f/a%2f.hidden",
             "/a;jsessionid=..",
+            "/caf%c3%a9/menu",
+            "/caf\u{e9}/menu",
         ] {
             assert!(!has_dot_segment(path), "{:?}", path);
         }
