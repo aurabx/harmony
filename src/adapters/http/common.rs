@@ -8,9 +8,9 @@ use http::{HeaderMap, Method, Uri};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-/// Return true when a request path holds a `.` or `..` segment, percent-encoded
-/// or not. A query or fragment is ignored, because the HTTP client does not
-/// resolve them.
+/// Return true when a request path holds a `.` or `..` segment, in any form
+/// that Harmony's HTTP client or a common upstream would resolve. A query or
+/// fragment is ignored, because neither resolves them.
 ///
 /// The HTTP client resolves these segments when it parses the upstream URL, but
 /// routing and `path_filter` see them unresolved. A client could use one to
@@ -18,18 +18,25 @@ use std::net::SocketAddr;
 /// rule. This reads the path as the URL parser does: `\\` also splits segments,
 /// tab, CR and LF are removed anywhere, and control characters and spaces are
 /// trimmed from the end of the URL.
+///
+/// It also covers what the HTTP client leaves alone but an upstream may resolve.
+/// `%2f` and `%5c` split segments on an upstream that decodes them first, and
+/// `;` starts a path parameter that Tomcat and others strip, as in `..;/`.
 pub fn has_dot_segment(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    path.split(['/', '\\']).any(|segment| {
-        let decoded: String = segment
-            .chars()
-            .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
-            .collect();
-        let decoded = decoded
-            .trim_matches(|c: char| c <= ' ')
-            .to_ascii_lowercase()
-            .replace("%2e", ".");
-        decoded == "." || decoded == ".."
+    let normalised: String = path
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .replace("%2f", "/")
+        .replace("%5c", "\\")
+        .replace("%3b", ";")
+        .replace("%2e", ".");
+    normalised.split(['/', '\\']).any(|segment| {
+        let name = segment.split(';').next().unwrap_or_default();
+        let name = name.trim_matches(|c: char| c <= ' ');
+        name == "." || name == ".."
     })
 }
 
@@ -230,6 +237,39 @@ mod tests {
             assert!(has_dot_segment(path), "{:?}", path);
             let url = url::Url::parse(&format!("https://h/base/{}", path)).unwrap();
             assert!(!url.path().contains(".."), "{:?}", path);
+        }
+    }
+
+    #[test]
+    fn has_dot_segment_finds_forms_an_upstream_would_resolve() {
+        for path in [
+            "/..%2fadmin",
+            "/..%2Fadmin",
+            "/..%5cadmin",
+            "/x/%2e%2e%2fadmin",
+            "/a%2f..%2fb",
+            "/..;/admin",
+            "/..;v=1/admin",
+            "/.;/admin",
+            "/..%3b/admin",
+            "/%2e%2e;/admin",
+            "/.%2\tf",
+        ] {
+            assert!(has_dot_segment(path), "{:?}", path);
+        }
+    }
+
+    #[test]
+    fn has_dot_segment_allows_ordinary_encoded_slashes_and_parameters() {
+        for path in [
+            "/a%2fb",
+            "/a;v=1/b",
+            "/users;id=..",
+            "/;/a",
+            "/1.2.840%2f3.4",
+            "/a..;/b",
+        ] {
+            assert!(!has_dot_segment(path), "{:?}", path);
         }
     }
 
