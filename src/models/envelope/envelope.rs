@@ -1057,6 +1057,9 @@ mod tests {
             "..",
             "/.\t./admin",
             "/a/.. ",
+            "/..%2fadmin",
+            "/..;/admin",
+            "/%252e%252e/admin",
         ] {
             assert!(target_with_uri(uri).full_url().is_err(), "{}", uri);
         }
