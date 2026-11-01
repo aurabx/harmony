@@ -552,6 +552,9 @@ async fn dot_segment_paths_are_rejected_before_the_backend() {
         "/proxy/x/%2E%2E/y",
         "/proxy/x/.%2e/y",
         "/proxy/./y",
+        "/proxy/x/..%2fy",
+        "/proxy/x/..%5cy",
+        "/proxy/x/..;/y",
     ] {
         let config = load_config(&proxy_config(
             "http",

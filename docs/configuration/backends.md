@@ -115,7 +115,7 @@ If a backend has `bearer` or `basic` authentication and middleware also sets `Au
 
 ## Request Paths and Redirects
 
-A request path with a `.` or `..` segment gets 400 and never reaches middleware or a backend. This includes percent-encoded forms such as `%2e%2e`. It applies to HTTP and HTTP/3, on every endpoint and mesh ingress.
+A request path with a `.` or `..` segment gets 400 and never reaches middleware or a backend. This includes percent-encoded forms such as `%2e%2e`. It also includes forms that some upstreams resolve, such as `..%2f`, `..%5c`, `..;/`, double-encoded `%252e%252e` and `..%00`. Harmony fully decodes the path to check it. It also rejects a path that takes more than three levels of decoding, holds a `%u` escape, or decodes to invalid UTF-8. A path in a legacy encoding such as Latin-1 (`%e9`) is therefore rejected. It sends the path unchanged when it passes. A run of three or more dots, such as `...`, is allowed. It applies to HTTP and HTTP/3, on every endpoint and mesh ingress.
 
 The `http`, `http3`, `fhir`, `jmix_backend` and `http_streaming_backend` backends apply the same check to the path they send, because middleware can change that path after the first check. On `http`, `http3`, `fhir` and `jmix_backend`, a `transform` that writes such a value to `target_details.uri` fails the request before anything reaches the upstream. `http_streaming_backend` does not read `target_details`, so its check covers the `path` metadata key. See [Transform Middleware](middleware-transforms.md#transform-jolt).
 

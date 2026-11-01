@@ -8,28 +8,77 @@ use http::{HeaderMap, Method, Uri};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-/// Return true when a request path holds a `.` or `..` segment, percent-encoded
-/// or not. A query or fragment is ignored, because the HTTP client does not
-/// resolve them.
+/// Percent-decoding passes before a path counts as hostile. One more than the
+/// deepest encoding undone, because the last pass must show no change.
+const MAX_DECODE_PASSES: usize = 4;
+
+/// Unicode characters that some upstreams fold to a dot, a dot pair or a slash.
+const DOT_AND_SLASH_LOOKALIKES: [(char, &str); 7] = [
+    ('\u{ff0e}', "."),
+    ('\u{2024}', "."),
+    ('\u{fe52}', "."),
+    ('\u{2025}', ".."),
+    ('\u{ff0f}', "/"),
+    ('\u{2215}', "/"),
+    ('\u{ff3c}', "\\"),
+];
+
+/// Decode `path` until it stops changing. Returns `None` for a path that must be
+/// treated as hostile: one still changing after [`MAX_DECODE_PASSES`], one that
+/// holds a `%u` escape, or one that decodes to invalid UTF-8.
+///
+/// Tab, CR and LF go first, because the URL parser removes them and they could
+/// otherwise split an escape. The UTF-8 rule covers every overlong encoding of a
+/// dot or slash, so they need no list of their own.
+fn fully_decoded_path(path: &str) -> Option<String> {
+    let mut current = path.to_string();
+    for _ in 0..MAX_DECODE_PASSES {
+        let cleaned = current
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if cleaned.contains("%u") {
+            return None;
+        }
+        let decoded =
+            String::from_utf8(urlencoding::decode_binary(cleaned.as_bytes()).into_owned()).ok()?;
+        if decoded == current {
+            return Some(
+                DOT_AND_SLASH_LOOKALIKES
+                    .iter()
+                    .fold(decoded, |text, (from, to)| text.replace(*from, to)),
+            );
+        }
+        current = decoded;
+    }
+    None
+}
+
+/// Return true when a request path holds a `.` or `..` segment, in the forms
+/// that Harmony's HTTP client or an upstream may resolve. A query or fragment
+/// is ignored, because neither resolves them.
 ///
 /// The HTTP client resolves these segments when it parses the upstream URL, but
 /// routing and `path_filter` see them unresolved. A client could use one to
 /// leave the backend's base path, with Harmony's credential, or to pass an allow
-/// rule. This reads the path as the URL parser does: `\\` also splits segments,
-/// tab, CR and LF are removed anywhere, and control characters and spaces are
-/// trimmed from the end of the URL.
+/// rule. An upstream can resolve more than the HTTP client does, so the path is
+/// fully percent-decoded here, and a path that needs too many passes is treated
+/// as hostile. After decoding, `/` and `\\` split segments. `;` starts a path
+/// parameter, which Tomcat and others strip, as in `..;/`. `?` and `#` also end
+/// a name, and control characters and spaces are trimmed from it.
+///
+/// A run of three or more dots such as `...` is allowed, because it is not a
+/// dot segment to a URL parser.
 pub fn has_dot_segment(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    path.split(['/', '\\']).any(|segment| {
-        let decoded: String = segment
-            .chars()
-            .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
-            .collect();
-        let decoded = decoded
-            .trim_matches(|c: char| c <= ' ')
-            .to_ascii_lowercase()
-            .replace("%2e", ".");
-        decoded == "." || decoded == ".."
+    let Some(decoded) = fully_decoded_path(path) else {
+        return true;
+    };
+    decoded.split(['/', '\\']).any(|segment| {
+        let name = segment.split([';', '?', '#']).next().unwrap_or_default();
+        let name = name.trim_matches(|c: char| c <= ' ');
+        name == "." || name == ".."
     })
 }
 
@@ -234,6 +283,69 @@ mod tests {
     }
 
     #[test]
+    fn has_dot_segment_finds_forms_an_upstream_would_resolve() {
+        for path in [
+            "/..%2fadmin",
+            "/..%2Fadmin",
+            "/..%5cadmin",
+            "/x/%2e%2e%2fadmin",
+            "/a%2f..%2fb",
+            "/..;/admin",
+            "/..;v=1/admin",
+            "/.;/admin",
+            "/..%3b/admin",
+            "/%2e%2e;/admin",
+            "/.%2\tf",
+            "/..%3B/admin",
+            "/..%5Cadmin",
+            "/..%2F;/admin",
+            "/x/%252e%252e/y",
+            "/x/..%252fy",
+            "/x/..%25252fy",
+            "/x/..%00/y",
+            "/x/..%20/y",
+            "/x/..%09/y",
+            "/x/..%3f/y",
+            "/x/..%23/y",
+            "/x/..%c0%af/y",
+            "/x/%c0%ae%c0%ae/y",
+            "/x/%u002e%u002e/y",
+            "/x/%ef%bc%8e%ef%bc%8e/y",
+            "/x/%2525252525252e%2e/y",
+            "/x/%e0%80%ae%e0%80%ae/y",
+            "/x/%f0%80%80%ae./y",
+            "/x/%ff/y",
+            "/x/%u0041/y",
+            "/x/%e2%80%a5/y",
+            "/x/%ef%bc%bcadmin/..",
+            "/x/\u{ff0e}\u{ff0e}/y",
+        ] {
+            assert!(has_dot_segment(path), "{:?}", path);
+        }
+    }
+
+    #[test]
+    fn has_dot_segment_allows_ordinary_encoded_slashes_and_parameters() {
+        for path in [
+            "/a%2fb",
+            "/a;v=1/b",
+            "/users;id=..",
+            "/;/a",
+            "/1.2.840%2f3.4",
+            "/a..;/b",
+            "/a%2520b",
+            "/...",
+            "/studies/1.2.840.10008/frames/1,2,3",
+            "/f/a%2f.hidden",
+            "/a;jsessionid=..",
+            "/caf%c3%a9/menu",
+            "/caf\u{e9}/menu",
+        ] {
+            assert!(!has_dot_segment(path), "{:?}", path);
+        }
+    }
+
+    #[test]
     fn has_dot_segment_ignores_the_query_and_fragment() {
         for path in ["/a?next=/../b", "/a#/../b"] {
             assert!(!has_dot_segment(path), "{}", path);
@@ -242,14 +354,7 @@ mod tests {
 
     #[test]
     fn has_dot_segment_ignores_ordinary_paths() {
-        for path in [
-            "/",
-            "/a/b",
-            "/a/..b/c",
-            "/a/b../c",
-            "/file.json",
-            "/a/%252e%252e/b",
-        ] {
+        for path in ["/", "/a/b", "/a/..b/c", "/a/b../c", "/file.json"] {
             assert!(!has_dot_segment(path), "{}", path);
         }
     }
