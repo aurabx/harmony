@@ -710,6 +710,9 @@ mod shutdown_tests {
             .await
             .expect("adapter task did not finish")
             .unwrap();
+        // A restarting adapter starts its bind retry window about when the
+        // old task ends, so the port deadline starts here too.
+        let port_deadline = tokio::time::Instant::now() + HTTP3_BIND_RETRY_WINDOW;
 
         // quinn's default idle timeout is 30 s, so a close within 3 s means
         // the server closed the connection.
@@ -717,7 +720,29 @@ mod shutdown_tests {
             .await
             .expect("connection still open after adapter shutdown");
 
-        std::net::UdpSocket::bind(bind_addr).expect("UDP port still bound after shutdown");
+        // The task can end before quinn frees the port. Shutdown stops
+        // waiting for closing connections after HTTP3_CLOSE_DRAIN_TIMEOUT,
+        // and each connection keeps the UDP socket open until its closing
+        // period (three probe timeouts) ends. Under load that period can run
+        // past the drain timeout. A restart retries its bind for
+        // HTTP3_BIND_RETRY_WINDOW, so the port must be free within that
+        // window. A leaked Connection handle holds it forever and still fails.
+        loop {
+            match std::net::UdpSocket::bind(bind_addr) {
+                Ok(_) => break,
+                Err(e) if tokio::time::Instant::now() >= port_deadline => {
+                    panic!("UDP port still bound after shutdown: {e}");
+                }
+                Err(e) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse,
+                        "unexpected bind error: {e}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
     }
 
     /// On a restart the previous endpoint may still hold the UDP port while
