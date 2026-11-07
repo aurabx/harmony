@@ -785,10 +785,7 @@ impl MockDicomEndpoint {
                 // Mock C-ECHO - always successful
                 serde_json::json!({
                     "operation": "echo",
-                    "success": true,
-                    "remote_aet": "MOCK_DICOM",
-                    "host": "mock",
-                    "port": 11112
+                    "success": true
                 })
             }
             "find" | "/find" => self.handle_c_find(envelope, &path).await,

@@ -2,7 +2,7 @@
 title: Transform Middleware
 description: Reference for middleware that transforms or converts request and response data.
 status: active
-updated: 2026-10-31
+updated: 2026-11-08
 type: Configuration
 related:
   - configuration/middleware.md
@@ -129,6 +129,8 @@ type = "dicomweb_bridge"
 **Backend failures:**
 
 A `dicom_scu` backend reports a failed C-FIND, C-GET or C-MOVE with `"success": false` in its response. This covers a PACS that cannot be reached, an association that is rejected, and a failure part way through. Any results received before the failure are dropped, because they are incomplete. The response's `error` field holds a fixed message such as `C-FIND failed`. The backend writes the real error to the server log.
+
+Echo and store responses follow the same rule: `error` holds `C-ECHO failed` or `C-STORE failed`. No `dicom_scu` response names the PACS host, port or AE title. A STOW-RS store is not an upstream failure. The bridge turns its results into a Store Instances Response.
 
 When the bridge sees such a failure, it stops the request with an upstream failure error.
 

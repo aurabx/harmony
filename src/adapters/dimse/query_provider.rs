@@ -2766,15 +2766,15 @@ module = ""
             Some(serde_json::json!({
                 "operation": "store",
                 "success": false,
-                "error": "C-STORE to PACS@10.0.0.5:4242 failed: could not connect to server"
+                "error": "C-STORE failed"
             })),
         );
 
         let error = PipelineQueryProvider::check_store_response(&response)
             .expect_err("success:false must fail the store");
         assert!(
-            error.to_string().contains("could not connect to server"),
-            "the error should carry the receiver's reason: {}",
+            error.to_string().contains("\"C-STORE failed\""),
+            "the error should carry the receiver's message: {}",
             error
         );
     }
@@ -2795,9 +2795,7 @@ module = ""
         let not_stored = DicomScuStreamingBackend::build_store_response(
             &bridge_request_details(),
             &None,
-            &dimse::config::RemoteNode::new("PACS", "10.0.0.5", 4242),
             false,
-            Some("C-STORE to PACS@10.0.0.5:4242 failed: could not connect to server".to_string()),
             None,
             Some("1.2.3".to_string()),
         );
@@ -2844,8 +2842,8 @@ module = ""
         let error = PipelineQueryProvider::check_store_response(&last)
             .expect_err("a store the receiver could not complete must fail on the sender");
         assert!(
-            error.to_string().contains("could not connect to server"),
-            "the error should carry the receiver's reason: {}",
+            error.to_string().contains("\"C-STORE failed\""),
+            "the error should carry the receiver's fixed message: {}",
             error
         );
     }
