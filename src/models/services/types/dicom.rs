@@ -1825,6 +1825,82 @@ mod tests {
         );
     }
 
+    /// A backend whose remote node is a local port with nothing listening on
+    /// it. The port is bound and then released, so a connect is refused at
+    /// once instead of waiting for an association timeout.
+    fn unreachable_scu_backend() -> DicomScuBackend {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let port = listener.local_addr().expect("local address").port();
+        drop(listener);
+        DicomScuBackend {
+            local_aet: None,
+            aet: Some("REMOTE".to_string()),
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            use_tls: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backend_outgoing_request_returns_error_for_invalid_dimse_operation() {
+        // AURA-2577: an invalid DIMSE operation must come back as an Err, not
+        // a panic. Only backend config can select one (see the next test), so
+        // the bad value goes in dimse_retrieve_mode.
+        let env = make_envelope("/studies");
+        let mut options = opts();
+        options.insert(
+            "dimse_retrieve_mode".to_string(),
+            Value::String("bogus".to_string()),
+        );
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &options)
+            .await
+            .expect_err("an invalid DIMSE operation must be returned as an error");
+
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("dicom_scu backend request failed: "),
+            "{}",
+            msg
+        );
+        assert!(msg.contains("Invalid DIMSE operation: 'bogus'"), "{}", msg);
+    }
+
+    #[tokio::test]
+    async fn test_client_supplied_invalid_dimse_operation_is_ignored() {
+        // AURA-2577: a client cannot reach the invalid-operation error. An
+        // unknown operation in the x-dimse-op header or the path falls back to
+        // "get". The C-GET then fails at the unreachable remote node, which
+        // the backend reports as an HTTP 500 response with a generic message.
+        // The C-GET arm creates an empty ./tmp/dimse/<uuid> folder (gitignored).
+        let mut env = make_envelope("/bogus");
+        with_header(&mut env, "x-dimse-op", "bogus");
+        with_meta(&mut env, "path", "bogus");
+        assert_eq!(resolve_dimse_op(&env, &opts()), "get");
+
+        let backend = unreachable_scu_backend();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            backend.backend_outgoing_request(env, &opts()),
+        )
+        .await
+        .expect("a refused connection must fail fast, not wait for a timeout")
+        .expect("a failed C-GET must be reported as a response, not an Err");
+
+        assert_eq!(response.response_details.status, 500);
+        let normalized = response
+            .normalized_data
+            .expect("the failure response must carry a JSON body");
+        assert_eq!(normalized["operation"], "get", "{}", normalized);
+        assert_eq!(normalized["success"], false, "{}", normalized);
+        assert_eq!(normalized["error"], "C-GET failed", "{}", normalized);
+        let body = normalized.to_string();
+        assert!(!body.contains("Invalid DIMSE operation"), "{}", body);
+        assert!(!body.contains("127.0.0.1"), "{}", body);
+        assert!(!body.contains("REMOTE"), "{}", body);
+    }
+
     // ── 3. Path-based (the bug scenario) ──────────────────────────────────────
 
     #[test]
