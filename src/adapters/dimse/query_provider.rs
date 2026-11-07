@@ -855,6 +855,10 @@ impl PipelineQueryProvider {
             ));
         }
 
+        // The backend's own record of a C-GET or C-MOVE folder. A body can
+        // never name a folder: any upstream can write a body.
+        let retrieved_folder = response.retrieved_folder.clone();
+
         // Try to parse response body as JSON
         let json_data = if let Some(normalized) = response.normalized_data {
             normalized
@@ -877,6 +881,20 @@ impl PipelineQueryProvider {
                     operation, reason
                 ),
             ));
+        }
+
+        if let Some(folder) = retrieved_folder {
+            if folder.path().is_dir() {
+                tracing::debug!(
+                    "response_to_datasets: reading DICOM files from folder: {:?}",
+                    folder.path()
+                );
+                return Self::folder_to_datasets(folder.path());
+            }
+            tracing::warn!(
+                "response_to_datasets: retrieved folder does not exist or is not a directory: {:?}",
+                folder.path()
+            );
         }
 
         // Use envelope unwrapper to extract clean DICOM content
@@ -904,13 +922,6 @@ impl PipelineQueryProvider {
                 );
                 let dataset = Self::binary_to_dataset(&bytes)?;
                 Ok(vec![dataset])
-            }
-            UnwrappedContent::FolderPath(folder_path) => {
-                tracing::debug!(
-                    "response_to_datasets: reading DICOM files from folder: {:?}",
-                    folder_path
-                );
-                Self::folder_to_datasets(&folder_path)
             }
             UnwrappedContent::Empty => {
                 tracing::debug!("response_to_datasets: no content to convert");
@@ -2297,6 +2308,76 @@ module = ""
         .expect("to_json failed")
         .to_bytes()
         .expect("to_bytes failed")
+    }
+
+    /// A unique folder under ./tmp holding one `.dcm` file, removed on drop.
+    struct FolderWithInstance(std::path::PathBuf);
+
+    impl FolderWithInstance {
+        fn new() -> Self {
+            let dir = std::path::PathBuf::from("./tmp")
+                .join(format!("retrieved-folder-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create folder");
+            std::fs::write(dir.join("instance.dcm"), b"not parsed here").expect("write file");
+            Self(dir)
+        }
+    }
+
+    impl Drop for FolderWithInstance {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_to_datasets_ignores_a_folder_path_in_the_body() {
+        // Any upstream can write a body. A local folder named there must not
+        // be sent to the DICOM peer.
+        let folder = FolderWithInstance::new();
+        let body = serde_json::json!({
+            "operation": "get",
+            "success": true,
+            "folder_path": folder.0.to_string_lossy(),
+        });
+        let envelope = backend_response_after_round_trip(
+            200,
+            Some("application/json"),
+            body.to_string().as_bytes(),
+        );
+        let datasets =
+            PipelineQueryProvider::response_to_datasets(envelope, Operation::Retrieve, false)
+                .await
+                .expect("the body is a valid empty result");
+        assert!(datasets.is_empty(), "read {} files", datasets.len());
+    }
+
+    #[tokio::test]
+    async fn response_to_datasets_reads_the_backend_retrieved_folder() {
+        let folder = FolderWithInstance::new();
+        let body = br#"{"operation":"get","success":true,"file_count":1}"#;
+        let mut envelope = ResponseEnvelope::from_backend_with_command(
+            bridge_request_details(),
+            200,
+            HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body.to_vec(),
+            None,
+            None,
+        );
+        envelope.retrieved_folder = Some(crate::models::envelope::envelope::RetrievedFolder::new(
+            folder.0.clone(),
+        ));
+        // The executor's JSON round trip must keep the folder.
+        let envelope = envelope
+            .to_json()
+            .expect("to_json failed")
+            .to_bytes()
+            .expect("to_bytes failed");
+
+        let datasets =
+            PipelineQueryProvider::response_to_datasets(envelope, Operation::Retrieve, false)
+                .await
+                .expect("the folder converts to datasets");
+        assert_eq!(datasets.len(), 1);
     }
 
     #[tokio::test]

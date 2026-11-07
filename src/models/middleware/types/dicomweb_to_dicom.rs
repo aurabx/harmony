@@ -12,7 +12,7 @@ use img::ImageEncoder;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 
 /// Bridge middleware that maps DICOMweb HTTP requests (QIDO/WADO) into DIMSE operations
 /// and converts DICOM responses back to DICOMweb format.
@@ -276,17 +276,20 @@ impl DICOMwebToDICOMMiddleware {
         }
     }
 
-    fn read_instance_bytes(folder_path: &str) -> Result<Vec<Vec<u8>>, InstanceReadError> {
+    /// Reads every file in the folder a DIMSE retrieve wrote.
+    ///
+    /// `folder` comes from `ResponseEnvelope::retrieved_folder`, never from
+    /// the response body.
+    fn read_instance_bytes(folder: &Path) -> Result<Vec<Vec<u8>>, InstanceReadError> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
-        let base = PathBuf::from(folder_path);
-        if !base.exists() {
+        if !folder.exists() {
             return Err(InstanceReadError::Unreadable(format!(
                 "folder not found: {}",
-                folder_path
+                folder.display()
             )));
         }
         let unreadable = |e: std::io::Error| InstanceReadError::Unreadable(e.to_string());
-        for entry in fs::read_dir(&base).map_err(unreadable)? {
+        for entry in fs::read_dir(folder).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
             let p = entry.path();
             if p.is_file() {
@@ -355,8 +358,8 @@ pub(crate) fn is_wado_retrieve_path(path: &str) -> bool {
 /// Returns `"get"` or `"move"` when the response came from a DIMSE retrieve.
 ///
 /// A DICOMweb HTTP backend sends no `operation` key, so its responses never
-/// match. A DIMSE retrieve result carries internal fields such as
-/// `folder_path`, so it must never reach the client as it is.
+/// match. A DIMSE retrieve result is backend JSON, not DICOMweb, so it must
+/// never reach the client as it is.
 pub(crate) fn dimse_retrieve_operation(nd: &Value) -> Option<&str> {
     nd.get("operation")
         .and_then(Value::as_str)
@@ -1322,8 +1325,10 @@ impl Middleware for DICOMwebToDICOMMiddleware {
         if matches!(resolved_op, Some(Operation::Retrieve | Operation::Move))
             && is_wado_retrieve_path(&path)
         {
-            if let Some(folder_path) = nd.get("folder_path").and_then(|v| v.as_str()) {
-                match Self::read_instance_bytes(folder_path) {
+            // Only the backend sets retrieved_folder. A folder_path key in the
+            // response body is ignored, since any upstream can write one.
+            if let Some(folder) = envelope.retrieved_folder.clone() {
+                match Self::read_instance_bytes(folder.path()) {
                     Ok(parts) => {
                         let (boundary, body_bytes) = Self::build_multipart(parts);
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&body_bytes);
@@ -1355,7 +1360,7 @@ impl Middleware for DICOMwebToDICOMMiddleware {
                         // holds the server-side folder path, to the client.
                         tracing::error!(
                             dicomweb_subpath = %path,
-                            folder_path = %folder_path,
+                            folder = %folder.path().display(),
                             error = %e,
                             "dicomweb_bridge.right: could not read retrieved instances"
                         );
@@ -1389,7 +1394,7 @@ impl Middleware for DICOMwebToDICOMMiddleware {
                 "image/jpeg"
             };
 
-            if let Some(folder_path) = nd.get("folder_path").and_then(|v| v.as_str()) {
+            if let Some(folder) = envelope.retrieved_folder.clone() {
                 // Parse instance UID and frame numbers from path
                 let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
                 // expected: studies/{study}/series/{series}/instances/{instance}/frames/{frames}
@@ -1400,15 +1405,14 @@ impl Middleware for DICOMwebToDICOMMiddleware {
                     .filter_map(|s| s.parse::<usize>().ok())
                     .collect();
 
-                // Pick instance file path from folder_path
+                // Pick the instance file from the retrieve folder
                 let instance_path = {
                     // try to match SOPInstanceUID; fallback to first file
-                    let base = std::path::PathBuf::from(folder_path);
                     let mut chosen: Option<std::path::PathBuf> = None;
-                    let rd = std::fs::read_dir(&base).map_err(|e| {
+                    let rd = std::fs::read_dir(folder.path()).map_err(|e| {
                         tracing::error!(
                             dicomweb_subpath = %path,
-                            folder_path = %folder_path,
+                            folder = %folder.path().display(),
                             error = %e,
                             "dicomweb_bridge.right: could not read retrieved frames folder"
                         );
@@ -1595,8 +1599,8 @@ impl Middleware for DICOMwebToDICOMMiddleware {
         }
 
         // A DIMSE retrieve result that no branch above turned into DICOMweb,
-        // for example bulkdata or a frames request without a folder. It holds
-        // internal fields such as folder_path and must not reach the client.
+        // for example bulkdata or a frames request without a folder. Backend
+        // JSON is not a DICOMweb response and must not reach the client.
         if let Some(operation) = dimse_retrieve_operation(&nd) {
             tracing::error!(
                 operation = %operation,
@@ -1831,6 +1835,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         // Process through the right-side middleware
@@ -2057,6 +2062,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = bridge.right(envelope).await;
@@ -2215,6 +2221,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = bridge.right(envelope).await;
@@ -2285,6 +2292,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = bridge.right(envelope).await;
@@ -2352,6 +2360,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = bridge.right(envelope).await;
@@ -2418,6 +2427,7 @@ mod tests {
                 ]
             })),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         // 4. Pass through right() — should dispatch on Command to produce QIDO response
@@ -2484,6 +2494,7 @@ mod tests {
                 "image_data": "mock_rendered_content"
             })),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         // 4. Pass through right() — rendered response should pass through untransformed
@@ -2546,6 +2557,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = bridge.right(envelope).await.unwrap();
@@ -2958,6 +2970,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         }
     }
 
@@ -3036,6 +3049,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         }
     }
 
@@ -3200,19 +3214,18 @@ mod tests {
     async fn test_right_unreadable_instance_folder_is_an_error() {
         use crate::models::envelope::command::Operation;
         let bridge = DICOMwebToDICOMMiddleware::new();
-        let envelope = retrieve_response_envelope(
-            INSTANCE_PATH,
-            Operation::Retrieve,
-            serde_json::json!({
-                "operation": "get",
-                "success": true,
-                "folder_path": "./tmp/aura-2566-folder-that-does-not-exist"
-            }),
+        let envelope = with_folder(
+            retrieve_response_envelope(
+                INSTANCE_PATH,
+                Operation::Retrieve,
+                serde_json::json!({"operation": "get", "success": true}),
+            ),
+            Path::new("./tmp/aura-2566-folder-that-does-not-exist"),
         );
 
         let err = match bridge.right(envelope).await {
             Ok(envelope) => panic!(
-                "backend JSON with folder_path must not pass through: {:?}",
+                "backend JSON for an unreadable folder must not pass through: {:?}",
                 envelope.normalized_data
             ),
             Err(e) => e,
@@ -3231,8 +3244,8 @@ mod tests {
             Self(dir)
         }
 
-        fn path(&self) -> String {
-            self.0.to_string_lossy().into_owned()
+        fn path(&self) -> &Path {
+            &self.0
         }
     }
 
@@ -3242,18 +3255,26 @@ mod tests {
         }
     }
 
-    fn get_success(folder_path: Option<String>) -> Value {
-        let mut nd = serde_json::json!({
+    /// The JSON a successful C-GET returns. The folder is not in it.
+    fn get_success() -> Value {
+        serde_json::json!({
             "operation": "get",
             "success": true,
             "instances": [],
             "folder_id": "internal-folder-id",
             "file_count": 0
-        });
-        if let Some(folder_path) = folder_path {
-            nd["folder_path"] = Value::String(folder_path);
-        }
-        nd
+        })
+    }
+
+    /// Puts `folder` on the envelope, as the `dicom_scu` backend does.
+    fn with_folder(
+        mut envelope: ResponseEnvelope<Value>,
+        folder: &Path,
+    ) -> ResponseEnvelope<Value> {
+        envelope.retrieved_folder = Some(crate::models::envelope::envelope::RetrievedFolder::new(
+            folder.to_path_buf(),
+        ));
+        envelope
     }
 
     fn expect_plain_error(result: Result<ResponseEnvelope<Value>, Error>) -> Error {
@@ -3285,7 +3306,7 @@ mod tests {
 
     #[test]
     fn test_dimse_retrieve_operation_matches_get_and_move_only() {
-        assert_eq!(dimse_retrieve_operation(&get_success(None)), Some("get"));
+        assert_eq!(dimse_retrieve_operation(&get_success()), Some("get"));
         assert_eq!(
             dimse_retrieve_operation(&serde_json::json!({"operation": "move"})),
             Some("move")
@@ -3305,10 +3326,9 @@ mod tests {
         use crate::models::envelope::command::Operation;
         let bridge = DICOMwebToDICOMMiddleware::new();
         let path = format!("{}/rendered", INSTANCE_PATH);
-        let envelope = retrieve_response_envelope(
-            &path,
-            Operation::Retrieve,
-            get_success(Some("./tmp/internal".to_string())),
+        let envelope = with_folder(
+            retrieve_response_envelope(&path, Operation::Retrieve, get_success()),
+            Path::new("./tmp/internal"),
         );
 
         expect_plain_error(bridge.right(envelope).await);
@@ -3336,10 +3356,13 @@ mod tests {
     async fn test_right_bulkdata_from_dimse_backend_is_an_error() {
         use crate::models::envelope::command::Operation;
         let bridge = DICOMwebToDICOMMiddleware::new();
-        let envelope = retrieve_response_envelope(
-            "/dicomweb/bulkdata/1.2.3/7fe00010",
-            Operation::Retrieve,
-            get_success(Some("./tmp/internal".to_string())),
+        let envelope = with_folder(
+            retrieve_response_envelope(
+                "/dicomweb/bulkdata/1.2.3/7fe00010",
+                Operation::Retrieve,
+                get_success(),
+            ),
+            Path::new("./tmp/internal"),
         );
 
         expect_plain_error(bridge.right(envelope).await);
@@ -3350,7 +3373,7 @@ mod tests {
         use crate::models::envelope::command::Operation;
         let bridge = DICOMwebToDICOMMiddleware::new();
         let path = format!("{}/frames/1", INSTANCE_PATH);
-        let envelope = retrieve_response_envelope(&path, Operation::Retrieve, get_success(None));
+        let envelope = retrieve_response_envelope(&path, Operation::Retrieve, get_success());
 
         expect_plain_error(bridge.right(envelope).await);
     }
@@ -3361,10 +3384,9 @@ mod tests {
         let bridge = DICOMwebToDICOMMiddleware::new();
         let folder = EmptyFolder::new();
         let path = format!("{}/frames/1", INSTANCE_PATH);
-        let envelope = retrieve_response_envelope(
-            &path,
-            Operation::Retrieve,
-            get_success(Some(folder.path())),
+        let envelope = with_folder(
+            retrieve_response_envelope(&path, Operation::Retrieve, get_success()),
+            folder.path(),
         );
 
         expect_not_found(bridge.right(envelope).await);
@@ -3375,13 +3397,61 @@ mod tests {
         use crate::models::envelope::command::Operation;
         let bridge = DICOMwebToDICOMMiddleware::new();
         let folder = EmptyFolder::new();
-        let envelope = retrieve_response_envelope(
-            INSTANCE_PATH,
-            Operation::Retrieve,
-            get_success(Some(folder.path())),
+        let envelope = with_folder(
+            retrieve_response_envelope(INSTANCE_PATH, Operation::Retrieve, get_success()),
+            folder.path(),
         );
 
         expect_not_found(bridge.right(envelope).await);
+    }
+
+    /// A folder under ./tmp that holds one file the client must never see.
+    fn folder_with_secret() -> EmptyFolder {
+        let folder = EmptyFolder::new();
+        std::fs::write(folder.path().join("secret.txt"), b"SECRET-FILE-CONTENTS").unwrap();
+        folder
+    }
+
+    #[tokio::test]
+    async fn test_right_ignores_folder_path_from_an_http_backend() {
+        use crate::models::envelope::command::Operation;
+        let bridge = DICOMwebToDICOMMiddleware::new();
+        let folder = folder_with_secret();
+        let upstream = serde_json::json!({"folder_path": folder.path().to_string_lossy()});
+        let envelope =
+            retrieve_response_envelope(INSTANCE_PATH, Operation::Retrieve, upstream.clone());
+
+        let nd = bridge
+            .right(envelope)
+            .await
+            .unwrap()
+            .normalized_data
+            .unwrap();
+
+        assert_eq!(nd, upstream, "the bridge must not read the folder");
+    }
+
+    #[tokio::test]
+    async fn test_right_ignores_spoofed_dimse_folder_path_in_body() {
+        use crate::models::envelope::command::Operation;
+        let folder = folder_with_secret();
+        let frames_path = format!("{}/frames/1", INSTANCE_PATH);
+        for path in [INSTANCE_PATH, frames_path.as_str()] {
+            let bridge = DICOMwebToDICOMMiddleware::new();
+            // An upstream can send DIMSE-shaped JSON. Only the envelope field
+            // names a folder.
+            let mut body = get_success();
+            body["folder_path"] = Value::String(folder.path().to_string_lossy().into_owned());
+            let envelope = retrieve_response_envelope(path, Operation::Retrieve, body);
+
+            let err = expect_plain_error(bridge.right(envelope).await);
+            assert!(
+                !err.to_string().contains("SECRET-FILE-CONTENTS"),
+                "{}: {}",
+                path,
+                err
+            );
+        }
     }
 
     #[test]
@@ -3415,10 +3485,9 @@ mod tests {
         let folder = EmptyFolder::new();
         std::fs::write(folder.0.join("a.dcm"), b"FIRST-INSTANCE").unwrap();
         std::fs::write(folder.0.join("b.dcm"), b"SECOND-INSTANCE").unwrap();
-        let envelope = retrieve_response_envelope(
-            full_path,
-            Operation::Retrieve,
-            get_success(Some(folder.path())),
+        let envelope = with_folder(
+            retrieve_response_envelope(full_path, Operation::Retrieve, get_success()),
+            folder.path(),
         );
 
         let nd = bridge
@@ -3457,10 +3526,13 @@ mod tests {
         use crate::models::envelope::command::Operation;
         let bridge = DICOMwebToDICOMMiddleware::new();
         let folder = EmptyFolder::new();
-        let envelope = retrieve_response_envelope(
-            "/dicomweb/studies/1.2.3",
-            Operation::Retrieve,
-            get_success(Some(folder.path())),
+        let envelope = with_folder(
+            retrieve_response_envelope(
+                "/dicomweb/studies/1.2.3",
+                Operation::Retrieve,
+                get_success(),
+            ),
+            folder.path(),
         );
 
         expect_not_found(bridge.right(envelope).await);

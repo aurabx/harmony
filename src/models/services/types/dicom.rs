@@ -1,6 +1,6 @@
 use crate::config::config::ConfigError;
 use crate::models::connection::ConnectionConfig;
-use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope};
+use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope, RetrievedFolder};
 use crate::models::services::services::{ServiceHandler, ServiceType};
 use async_trait::async_trait;
 use axum::{body::Body, response::Response};
@@ -20,7 +20,7 @@ use dicom_json_tool as djt;
 use dimse::types::{DatasetStream, FindQuery, GetQuery, QueryLevel};
 use dimse::{DimseConfig, DimseScu, RemoteNode};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -210,10 +210,11 @@ impl ServiceHandler<Value> for DicomScuBackend {
         options: &HashMap<String, Value>,
     ) -> Result<ResponseEnvelope<Vec<u8>>, Error> {
         // Backend usage - perform DIMSE SCU operations
-        envelope = self
+        let outcome = self
             .handle_backend_request(&mut envelope, options)
             .await
             .map_err(|e| Error::from(format!("dicom_scu backend request failed: {}", e)))?;
+        let envelope = outcome.envelope;
 
         let (status, metadata) = backend_response_status(envelope.normalized_data.as_ref());
 
@@ -236,6 +237,7 @@ impl ServiceHandler<Value> for DicomScuBackend {
         );
 
         response_envelope.normalized_data = envelope.normalized_data;
+        response_envelope.retrieved_folder = outcome.retrieved_folder;
 
         Ok(response_envelope)
     }
@@ -290,13 +292,33 @@ impl ServiceHandler<Value> for DicomScuBackend {
     }
 }
 
+/// What one DIMSE operation produced.
+#[derive(Debug)]
+struct DimseOutcome {
+    /// The request envelope, with the operation's JSON result in
+    /// `normalized_data`.
+    envelope: RequestEnvelope<Vec<u8>>,
+    /// The local folder a C-GET or C-MOVE wrote its instances to. It is kept
+    /// out of the JSON so a response body can never name a local folder.
+    retrieved_folder: Option<RetrievedFolder>,
+}
+
+impl DimseOutcome {
+    fn without_folder(envelope: RequestEnvelope<Vec<u8>>) -> Self {
+        Self {
+            envelope,
+            retrieved_folder: None,
+        }
+    }
+}
+
 impl DicomScuBackend {
     /// Handle backend (SCU) request processing
     async fn handle_backend_request(
         &self,
         envelope: &mut RequestEnvelope<Vec<u8>>,
         options: &HashMap<String, Value>,
-    ) -> Result<RequestEnvelope<Vec<u8>>, Error> {
+    ) -> Result<DimseOutcome, Error> {
         // Create remote node configuration
         let remote_node = self
             .create_remote_node(options)
@@ -353,6 +375,7 @@ impl DicomScuBackend {
             )));
         }
 
+        let mut retrieved_folder: Option<PathBuf> = None;
         let result = match normalized_op.as_str() {
             "echo" => {
                 // Perform C-ECHO
@@ -534,7 +557,7 @@ impl DicomScuBackend {
                                 MovePreflight::Unreachable(e) => {
                                     envelope.normalized_data =
                                         Some(dimse_failure_response("move", &e));
-                                    return Ok(envelope.clone());
+                                    return Ok(DimseOutcome::without_folder(envelope.clone()));
                                 }
                             };
                             if !any {
@@ -546,7 +569,7 @@ impl DicomScuBackend {
                                     .request_details
                                     .metadata
                                     .insert("skip_backends".into(), "true".into());
-                                return Ok(envelope.clone());
+                                return Ok(DimseOutcome::without_folder(envelope.clone()));
                             }
                         }
                     }
@@ -609,11 +632,11 @@ impl DicomScuBackend {
                                 Err(e) => {
                                     envelope.normalized_data =
                                         Some(dimse_failure_response("move", &e));
-                                    return Ok(envelope.clone());
+                                    return Ok(DimseOutcome::without_folder(envelope.clone()));
                                 }
                             };
                             if let dimse::types::DatasetStream::File { ref path, .. } = item {
-                                // For filesystem backend, files are already in folder_path.
+                                // For filesystem backend, files are already in the retrieve folder.
                                 // For non-filesystem, stream and persist via storage backend.
                                 if !is_fs_backend {
                                     if let Some(storage) = get_storage() {
@@ -670,7 +693,7 @@ impl DicomScuBackend {
                             }
                         }
 
-                        // Build response and attach folder_path/file_count
+                        // Build the response. The folder goes on the envelope, not in this JSON.
                         let mut response = serde_json::json!({
                             "operation": "move",
                             "success": true,
@@ -753,12 +776,10 @@ impl DicomScuBackend {
                                     }
                                 }
                             }
-                            response["folder_path"] =
-                                serde_json::json!(per_move_dir.to_string_lossy());
+                            retrieved_folder = Some(per_move_dir.clone());
                             response["file_count"] = serde_json::json!(moved_count);
                         } else if is_fs_backend {
-                            response["folder_path"] =
-                                serde_json::json!(folder_path.to_string_lossy());
+                            retrieved_folder = Some(folder_path.clone());
                         } else {
                             // Transient mode: if no files were produced, attempt a fallback C-GET into per-move folder
                             if file_count == 0 {
@@ -790,12 +811,13 @@ impl DicomScuBackend {
                                                 Err(e) => {
                                                     envelope.normalized_data =
                                                         Some(dimse_failure_response("move", &e));
-                                                    return Ok(envelope.clone());
+                                                    return Ok(DimseOutcome::without_folder(
+                                                        envelope.clone(),
+                                                    ));
                                                 }
                                             }
                                         }
-                                        response["folder_path"] =
-                                            serde_json::json!(folder_path.to_string_lossy());
+                                        retrieved_folder = Some(folder_path.clone());
                                         response["file_count"] = serde_json::json!(produced);
                                     }
                                 }
@@ -974,7 +996,7 @@ impl DicomScuBackend {
                                     // incomplete and the retrieve has failed.
                                     envelope.normalized_data =
                                         Some(dimse_failure_response("get", &e));
-                                    return Ok(envelope.clone());
+                                    return Ok(DimseOutcome::without_folder(envelope.clone()));
                                 }
                             }
                         }
@@ -999,7 +1021,7 @@ impl DicomScuBackend {
                             }
                         }
 
-                        let mut resp = serde_json::json!({
+                        let resp = serde_json::json!({
                             "operation": "get",
                             "success": true,
                             "instances": instances,
@@ -1007,7 +1029,7 @@ impl DicomScuBackend {
                             "file_count": file_count
                         });
                         if is_fs_backend {
-                            resp["folder_path"] = serde_json::json!(folder_path.to_string_lossy());
+                            retrieved_folder = Some(folder_path.clone());
                         }
                         resp
                     }
@@ -1050,7 +1072,10 @@ impl DicomScuBackend {
         };
 
         envelope.normalized_data = Some(result);
-        Ok(envelope.clone())
+        Ok(DimseOutcome {
+            envelope: envelope.clone(),
+            retrieved_folder: retrieved_folder.map(RetrievedFolder::new),
+        })
     }
 
     /// Send each STOW-RS part to `remote_node`, one C-STORE per part.
@@ -2203,7 +2228,7 @@ mod tests {
             .await
             .expect("the backend answers a store");
 
-        let result = response.normalized_data.expect("store result");
+        let result = response.envelope.normalized_data.expect("store result");
         assert_eq!(result["success"], true, "store result: {}", result);
         // The DICOMweb bridge builds the PS3.18 response from these entries.
         assert_eq!(
@@ -2260,7 +2285,7 @@ mod tests {
             .await
             .expect("the backend answers a store");
 
-        let result = response.normalized_data.expect("store result");
+        let result = response.envelope.normalized_data.expect("store result");
         assert_eq!(result["success"], false, "store result: {}", result);
         let entry = &result["results"][0];
         assert_eq!(entry["success"], false, "entry: {}", entry);
@@ -2298,7 +2323,7 @@ mod tests {
             .await
             .expect("the backend answers a store");
 
-        let result = response.normalized_data.expect("store result");
+        let result = response.envelope.normalized_data.expect("store result");
         let entry = &result["results"][0];
         assert_eq!(entry["success"], false, "entry: {}", entry);
         assert_eq!(entry["failure_reason"], 272, "entry: {}", entry);

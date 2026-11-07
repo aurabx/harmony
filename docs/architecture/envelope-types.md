@@ -2,7 +2,7 @@
 title: Envelope Types
 description: Field reference for RequestEnvelope, ResponseEnvelope, and ProtocolCtx.
 status: active
-updated: 2026-10-24
+updated: 2026-11-08
 type: Architecture
 related:
   - architecture/envelope.md
@@ -128,6 +128,7 @@ pub struct ResponseEnvelope<T> {
     pub response_details: ResponseDetails,
     pub original_data: T,
     pub normalized_data: Option<serde_json::Value>,
+    pub retrieved_folder: Option<RetrievedFolder>,
 }
 ```
 
@@ -138,6 +139,7 @@ pub struct ResponseEnvelope<T> {
 | `response_details` | `ResponseDetails` | Status code, headers, metadata |
 | `original_data` | `T` (generic) | Response payload |
 | `normalized_data` | `Option<serde_json::Value>` | JSON representation of response |
+| `retrieved_folder` | `Option<RetrievedFolder>` | Local folder a `dicom_scu` C-GET or C-MOVE wrote its instances to. Only code in the crate can create one, and serde skips it, so no response body can set it. `dicomweb_bridge`, `jmix_builder` and the DIMSE SCP adapter read retrieved instances from here. |
 
 ### ResponseDetails
 

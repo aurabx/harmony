@@ -2,7 +2,7 @@
 title: Transform Middleware
 description: Reference for middleware that transforms or converts request and response data.
 status: active
-updated: 2026-10-31
+updated: 2026-11-08
 type: Configuration
 related:
   - configuration/middleware.md
@@ -83,7 +83,8 @@ skip_listing = true   # Skip DICOM files from files.json manifest
 - Passes through to backends when no local package exists
 
 **Right side behavior (response processing):**
-- Detects DICOM "move"/"get" responses containing `folder_path` and `instances`
+- Detects successful DICOM "move"/"get" responses from a `dicom_scu` backend that wrote its instances to a local folder
+- Takes the folder only from the backend itself. A `folder_path` key in a response body is ignored, so an upstream cannot make the middleware package or delete a local folder
 - Creates JMIX packages under storage using jmix-rs builder
 - Copies DICOM files from the backend folder into the package payload
 - Writes manifest.json and metadata.json files
@@ -138,7 +139,8 @@ When the bridge sees such a failure, it stops the request with an upstream failu
 
 Other retrieve outcomes:
 
-- WADO-RS study, series and instance retrieves through `dicom_scu` need filesystem storage. The backend then returns a `folder_path` that holds the retrieved files. Without it, the response is `500 Internal Server Error`.
+- WADO-RS study, series and instance retrieves through `dicom_scu` need filesystem storage. The backend then writes the retrieved files to a local folder and passes that folder to the bridge inside the process. Without it, the response is `500 Internal Server Error`.
+- The bridge reads instance files only from the folder the `dicom_scu` backend made. A `folder_path` key in a backend response body is ignored, whatever else the body says. An HTTP upstream cannot make the bridge read a local directory.
 - A retrieve that succeeds but matches no instances returns `404 Not Found` with an empty body. This applies to study, series, instance and frame requests.
 - If the retrieved instances cannot be read, the client gets `500 Internal Server Error` with an empty body.
 - A DIMSE retrieve that the bridge cannot turn into a DICOMweb response returns `500 Internal Server Error` with an empty body. This covers rendered and thumbnail requests, because server-side rendering is not implemented. It also covers bulkdata requests.
