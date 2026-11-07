@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
 
+use super::dicom::{remote_node_label, STORE_FAILED_MESSAGE};
 use super::dicom_store_body::part10_from_store_body;
 use crate::router::route_config::RouteConfig;
 use crate::utils::Error;
@@ -334,12 +335,14 @@ impl DicomScuStreamingBackend {
     /// Metadata does not reach a dispatcher on another Harmony. Over HTTP only
     /// the body is sent, so the `success` key in the body is the result that
     /// dispatcher reads. Keep it.
+    ///
+    /// An HTTP endpoint in front of this backend sends the body to its client.
+    /// So the body names no remote node, and a failure carries only the fixed
+    /// `STORE_FAILED_MESSAGE`. The caller logs the SCU error.
     pub(crate) fn build_store_response(
         request_details: &crate::models::envelope::envelope::RequestDetails,
         command: &Option<Command>,
-        remote_node: &RemoteNode,
         success: bool,
-        error: Option<String>,
         sop_class_uid: Option<String>,
         sop_instance_uid: Option<String>,
     ) -> ResponseEnvelope<Vec<u8>> {
@@ -370,9 +373,6 @@ impl DicomScuStreamingBackend {
         let mut body = serde_json::json!({
             "operation": "store",
             "success": success,
-            "remote_aet": remote_node.ae_title,
-            "host": remote_node.host,
-            "port": remote_node.port,
         });
         if let Some(uid) = sop_class_uid {
             body["sop_class_uid"] = serde_json::json!(uid);
@@ -380,8 +380,8 @@ impl DicomScuStreamingBackend {
         if let Some(uid) = sop_instance_uid {
             body["sop_instance_uid"] = serde_json::json!(uid);
         }
-        if let Some(err) = error {
-            body["error"] = serde_json::json!(err);
+        if !success {
+            body["error"] = serde_json::json!(STORE_FAILED_MESSAGE);
         }
 
         let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
@@ -616,7 +616,8 @@ impl StreamingBackend for DicomScuStreamingBackend {
                 // arm once per C-STORE PDU and consumes the resulting response
                 // stream down to its last envelope, from which it reads
                 // `dicom_status` to decide the DIMSE status returned to the
-                // originating SCU.
+                // originating SCU. An HTTP endpoint in front of this backend
+                // also reaches this arm, and sends the body to its client.
                 let dataset = Self::extract_store_dataset(&envelope)?;
                 let sop_class_uid = dataset.metadata().sop_class_uid.clone();
                 let sop_instance_uid = dataset.metadata().sop_instance_uid.clone();
@@ -633,34 +634,34 @@ impl StreamingBackend for DicomScuStreamingBackend {
 
                 let request_details = envelope.request_details.clone();
                 let command = envelope.command.clone();
-                let remote_node_for_response = remote_node.clone();
-
                 let store_future = async move {
-                    let (success, error) = match scu.store(&remote_node, dataset).await {
+                    let success = match scu.store(&remote_node, dataset).await {
                         Ok(true) => {
                             debug!("dicom_scu_streaming store: C-STORE succeeded");
-                            (true, None)
+                            true
                         }
                         Ok(false) => {
-                            warn!("dicom_scu_streaming store: C-STORE returned false");
-                            (false, Some("SCU reported C-STORE failure".to_string()))
+                            warn!(
+                                "dicom_scu_streaming store: C-STORE to {} returned false",
+                                remote_node_label(&remote_node)
+                            );
+                            false
                         }
                         Err(e) => {
-                            let msg = format!(
-                                "C-STORE to {}@{}:{} failed: {}",
-                                remote_node.ae_title, remote_node.host, remote_node.port, e
+                            warn!(
+                                // `{:?}` escapes newlines in the PACS's error text.
+                                "dicom_scu_streaming store: C-STORE to {} failed: {:?}",
+                                remote_node_label(&remote_node),
+                                e.to_string()
                             );
-                            warn!("dicom_scu_streaming store: {}", msg);
-                            (false, Some(msg))
+                            false
                         }
                     };
 
                     Ok(Self::build_store_response(
                         &request_details,
                         &command,
-                        &remote_node_for_response,
                         success,
-                        error,
                         sop_class_uid,
                         sop_instance_uid,
                     ))
@@ -1610,16 +1611,13 @@ mod tests {
 
     #[test]
     fn test_build_store_response_success_sets_dicom_status_zero() {
-        let node = RemoteNode::new("PACS".to_string(), "127.0.0.1".to_string(), 4242);
         let request_details = dummy_request_details();
         let command = Some(Command::new(Operation::Store));
 
         let env = DicomScuStreamingBackend::build_store_response(
             &request_details,
             &command,
-            &node,
             true,
-            None,
             Some("1.2.840.10008.5.1.4.1.1.7".to_string()),
             Some("1.2.3.4.99.9".to_string()),
         );
@@ -1643,15 +1641,12 @@ mod tests {
 
     #[test]
     fn test_build_store_response_failure_sets_dicom_status_c000() {
-        let node = RemoteNode::new("PACS".to_string(), "127.0.0.1".to_string(), 4242);
         let request_details = dummy_request_details();
 
         let env = DicomScuStreamingBackend::build_store_response(
             &request_details,
             &None,
-            &node,
             false,
-            Some("association failed".to_string()),
             None,
             None,
         );
@@ -1669,8 +1664,62 @@ mod tests {
         assert_eq!(body.get("success"), Some(&serde_json::json!(false)));
         assert_eq!(
             body.get("error"),
-            Some(&serde_json::json!("association failed"))
+            Some(&serde_json::json!("C-STORE failed"))
         );
+    }
+
+    /// An HTTP endpoint sends the store body to its client, so a failed
+    /// C-STORE must not name the remote node or carry the SCU error.
+    #[tokio::test]
+    async fn test_failed_store_body_names_no_remote_node() {
+        // Nothing listens on this port, so the C-STORE cannot connect.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind a free port")
+            .local_addr()
+            .expect("local address")
+            .port();
+        let backend = make_backend(Some("LEAK_PACS"), Some("127.0.0.1"), Some(port));
+        let options = make_options(&[
+            ("aet", serde_json::json!("LEAK_PACS")),
+            ("host", serde_json::json!("127.0.0.1")),
+            ("port", serde_json::json!(port)),
+        ]);
+        // An HTTP client picks the operation with this header.
+        let mut headers = HashMap::new();
+        headers.insert("x-dimse-op".to_string(), "store".to_string());
+        let envelope = crate::models::envelope::envelope::RequestEnvelope::builder()
+            .method("POST".to_string())
+            .uri("/store".to_string())
+            .headers(headers)
+            .original_data(make_part10_bytes("1.2.3.4.99.10"))
+            .build()
+            .expect("build envelope");
+
+        let mut stream = backend
+            .backend_outgoing_stream(envelope, &options)
+            .await
+            .expect("the store starts");
+        let env = stream
+            .next()
+            .await
+            .expect("one envelope")
+            .expect("a failed store is an Ok envelope");
+
+        let body = env.normalized_data.expect("the response has a JSON body");
+        assert_eq!(body["success"], false, "body: {}", body);
+        assert_eq!(body["error"], "C-STORE failed", "body: {}", body);
+        let text = body.to_string();
+        for leaked in [
+            "LEAK_PACS",
+            "127.0.0.1",
+            &format!(":{}", port),
+            "remote_aet",
+            "host",
+        ] {
+            assert!(!text.contains(leaked), "body leaks {:?}: {}", leaked, text);
+        }
+        let raw = String::from_utf8(env.original_data).expect("UTF-8 body");
+        assert!(!raw.contains("LEAK_PACS"), "raw body: {}", raw);
     }
 
     #[tokio::test]

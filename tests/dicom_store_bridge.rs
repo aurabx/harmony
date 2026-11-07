@@ -47,7 +47,8 @@ const STORED_REPLY: &str = "{\"operation\":\"store\",\"success\":true}\n";
 
 /// What a receiving Harmony answers when its PACS did not take the instance.
 /// The HTTP status is still 200. Only the line says the store failed.
-const NOT_STORED_REPLY: &str = "{\"operation\":\"store\",\"success\":false,\"remote_aet\":\"PACS\",\"host\":\"127.0.0.1\",\"port\":4242,\"error\":\"C-STORE to PACS@127.0.0.1:4242 failed: connection refused\",\"_stream_sequence\":1}\n";
+const NOT_STORED_REPLY: &str =
+    "{\"operation\":\"store\",\"success\":false,\"error\":\"C-STORE failed\",\"_stream_sequence\":1}\n";
 
 /// Start a server that records every request and answers the way a receiving
 /// Harmony answers a C-STORE: HTTP 200 with `reply` as one NDJSON line.
@@ -550,8 +551,8 @@ async fn streaming_bridge_reports_a_store_the_receiver_could_not_complete() {
         "the receiver answered success:false, so the sending device must not be told the instance is stored",
     );
     assert!(
-        error.to_string().contains("connection refused"),
-        "the error should carry the receiver's reason: {}",
+        error.to_string().contains("C-STORE failed"),
+        "the error should carry the receiver's fixed message: {}",
         error
     );
 }
