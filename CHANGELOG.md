@@ -14,7 +14,7 @@
 - (AURA-2433) `forward_authorization` backend option. Set it to `true` to pass the client's `Authorization` header to the upstream when the backend has no authentication of its own. See docs/configuration/backends.md.
 
 ### Changed
-- (AURA-2575) `dicom_scu` C-GET and C-MOVE responses no longer include `folder_path`. The folder is `<storage path>/dimse/<folder_id>`, or `<storage_dir>/<folder_id>` with `persistent_store_scp`. `folder_id` is still in the response.
+- (AURA-2575) `dicom_scu` C-GET and C-MOVE responses no longer include `folder_path`. With filesystem storage the folder is `<storage path>/dimse/<folder_id>`, or `./tmp/dimse/<folder_id>` when no storage is configured. With `persistent_store_scp` it is `<storage_dir>/<folder_id>`. Non-filesystem storage has no local retrieve folder. `folder_id` is still in the response.
 - (AURA-2546) Building Harmony now requires Rust 1.88 or later.
 - (AURA-2546) Extracted upload files are owner-only: directories 0700 and files 0600. Permissions stored in an upload are ignored.
 - (AURA-2546) `POST /api/jmix` now rejects an archive with more than 1,000,000 entries, more than 256 GiB of declared uncompressed data, or an entry path over 4,096 bytes.

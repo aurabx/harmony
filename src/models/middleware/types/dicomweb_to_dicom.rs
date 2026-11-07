@@ -1356,8 +1356,8 @@ impl Middleware for DICOMwebToDICOMMiddleware {
                         ))));
                     }
                     Err(e) => {
-                        // Falling through would send the backend JSON, which
-                        // holds the server-side folder path, to the client.
+                        // Falling through would send the backend JSON to the
+                        // client. It is not a DICOMweb response.
                         tracing::error!(
                             dicomweb_subpath = %path,
                             folder = %folder.path().display(),
@@ -2315,7 +2315,7 @@ mod tests {
     #[tokio::test]
     async fn test_right_instance_rendered_not_treated_as_wado_instance() {
         // Regression test: ensure instance-level rendered path is NOT matched by the
-        // WADO instance retrieval branch (which would try to read DICOM files from folder_path)
+        // WADO instance retrieval branch, which would read the retrieved folder.
         use crate::models::envelope::command::{Command, Operation};
         let bridge = DICOMwebToDICOMMiddleware::new();
 
@@ -2340,10 +2340,10 @@ mod tests {
             metadata,
         };
 
-        let normalized_data = serde_json::json!({
-            "success": true,
-            "folder_path": "/nonexistent/path"
-        });
+        let normalized_data = serde_json::json!({"success": true});
+        // A readable folder, so a wrong match would build multipart from it.
+        let folder = EmptyFolder::new();
+        std::fs::write(folder.path().join("a.dcm"), b"INSTANCE").unwrap();
 
         let envelope = ResponseEnvelope {
             request_details,
@@ -2360,7 +2360,9 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            retrieved_folder: Some(crate::models::envelope::envelope::RetrievedFolder::new(
+                folder.path().to_path_buf(),
+            )),
         };
 
         let result = bridge.right(envelope).await;
@@ -2368,7 +2370,7 @@ mod tests {
 
         let processed = result.unwrap();
 
-        // Should NOT have tried to read from folder_path and build multipart.
+        // Should NOT have read the retrieved folder and built multipart.
         // If it had, it would have set dicomweb_response_type to "wado_instance".
         let nd = processed.normalized_data.unwrap();
         assert!(
