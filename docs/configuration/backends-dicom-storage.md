@@ -2,7 +2,7 @@
 title: DICOM, Storage, and Echo Backends
 description: Configuration for the DICOM SCU, storage, and echo backends.
 status: active
-updated: 2026-10-24
+updated: 2026-11-08
 type: Configuration
 related:
   - configuration/backends.md
@@ -126,12 +126,20 @@ A DICOMweb STOW-RS request reaches this backend as one C-STORE per part. The
 The response is JSON. Read `success` to learn the result:
 
 ```json
-{"operation":"store","success":true,"remote_aet":"ORTHANC","host":"localhost","port":4242,"sop_class_uid":"1.2.840.10008.5.1.4.1.1.2","sop_instance_uid":"1.2.3"}
+{"operation":"store","success":true,"sop_class_uid":"1.2.840.10008.5.1.4.1.1.2","sop_instance_uid":"1.2.3"}
 ```
 
-A failed store has `"success": false` and an `error` string. A `dicom_scp`
-endpoint in front of this backend then answers the sending device with status
-`0xC000`.
+A failed store has `"success": false`. The `error` field holds the fixed
+message `C-STORE failed`. A C-ECHO works the same way: a failed echo has
+`"success": false` and `C-ECHO failed`. Any endpoint may send the response to
+its client, so it never names the PACS host, port or AE title. The backend
+writes the real error and the PACS details to the server log. A `dicom_scp`
+endpoint in front of this backend answers the sending device with status
+`0xC000` when a store fails.
+
+A part that Harmony could not read is the exception. Its `error` says what is
+wrong with the instance the client sent, such as `part is not a DICOM Part 10
+file`.
 
 See [DIMSE Integration](../integrations/dicom-dimse.md) for detailed DIMSE usage.
 

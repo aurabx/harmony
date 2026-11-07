@@ -378,20 +378,28 @@ impl DicomScuBackend {
         let mut retrieved_folder: Option<PathBuf> = None;
         let result = match normalized_op.as_str() {
             "echo" => {
-                // Perform C-ECHO
+                // The remote node is left out of the body. Any endpoint may
+                // send it to the client. See `dimse_failure_response`.
                 match scu.echo(&remote_node).await {
-                    Ok(success) => serde_json::json!({
+                    Ok(true) => serde_json::json!({
                         "operation": "echo",
-                        "success": success,
-                        "remote_aet": remote_node.ae_title,
-                        "host": remote_node.host,
-                        "port": remote_node.port
+                        "success": true
                     }),
-                    Err(e) => serde_json::json!({
-                        "operation": "echo",
-                        "success": false,
-                        "error": e.to_string()
-                    }),
+                    Ok(false) => dimse_failure_response(
+                        "echo",
+                        &format_args!(
+                            "C-ECHO to {} returned a status other than Success",
+                            remote_node_label(&remote_node)
+                        ),
+                    ),
+                    Err(e) => dimse_failure_response(
+                        "echo",
+                        &format_args!(
+                            "C-ECHO to {} failed: {}",
+                            remote_node_label(&remote_node),
+                            e
+                        ),
+                    ),
                 }
             }
             "find" => {
@@ -1117,9 +1125,6 @@ impl DicomScuBackend {
             "total_parts": parts.len(),
             "succeeded": succeeded,
             "failed": failed,
-            "remote_aet": remote_node.ae_title,
-            "host": remote_node.host,
-            "port": remote_node.port,
         });
         if !instance_uids.is_empty() {
             response["sop_instance_uids"] = serde_json::json!(instance_uids);
@@ -1155,8 +1160,11 @@ impl DicomScuBackend {
         };
         let failure = match scu.store(remote_node, instance.dataset).await {
             Ok(true) => None,
-            Ok(false) => Some("C-STORE returned false".to_string()),
-            Err(e) => Some(e.to_string()),
+            Ok(false) => Some(store_failure_message(
+                remote_node,
+                &"the SCU reported the store as not done",
+            )),
+            Err(e) => Some(store_failure_message(remote_node, &e)),
         };
         stow_part_result(
             index,
@@ -1199,8 +1207,11 @@ impl DicomScuBackend {
         let outcome = scu.store(remote_node, dataset).await;
         let failure = match &outcome {
             Ok(true) => None,
-            Ok(false) => Some("C-STORE returned false".to_string()),
-            Err(e) => Some(e.to_string()),
+            Ok(false) => Some(store_failure_message(
+                remote_node,
+                &"the SCU reported the store as not done",
+            )),
+            Err(e) => Some(store_failure_message(remote_node, e)),
         };
         let result = stow_part_result(
             0,
@@ -1214,9 +1225,6 @@ impl DicomScuBackend {
                 let mut response = serde_json::json!({
                     "operation": "store",
                     "success": success,
-                    "remote_aet": remote_node.ae_title,
-                    "host": remote_node.host,
-                    "port": remote_node.port,
                     "results": [result.to_json()]
                 });
                 if let Some(uid) = sop_class_uid {
@@ -1227,10 +1235,10 @@ impl DicomScuBackend {
                 }
                 response
             }
-            Err(e) => serde_json::json!({
+            Err(_) => serde_json::json!({
                 "operation": "store",
                 "success": false,
-                "error": e.to_string(),
+                "error": STORE_FAILED_MESSAGE,
                 "results": [result.to_json()]
             }),
         }
@@ -1549,7 +1557,41 @@ fn backend_response_status(normalized: Option<&Value>) -> (u16, Option<HashMap<S
     (200, None)
 }
 
-/// The backend response for a failed C-FIND, C-GET or C-MOVE.
+/// The fixed message a response carries for a failed C-STORE.
+///
+/// The SCU error names hosts, ports and AE titles, so it stays in the server
+/// log. See `store_failure_message`.
+pub(crate) const STORE_FAILED_MESSAGE: &str = "C-STORE failed";
+
+/// The remote node as `AE@host:port`, for server logs only.
+///
+/// Never put this into a response body.
+pub(crate) fn remote_node_label(remote_node: &RemoteNode) -> String {
+    format!(
+        "{}@{}:{}",
+        remote_node.ae_title, remote_node.host, remote_node.port
+    )
+}
+
+/// Log a failed C-STORE and return the message for the response.
+///
+/// `error` is the SCU error, or why the SCU reported the store as not done.
+/// It is logged with the remote node, and the response gets
+/// `STORE_FAILED_MESSAGE`, because any endpoint may send the response to its
+/// client.
+fn store_failure_message(remote_node: &RemoteNode, error: &dyn std::fmt::Display) -> String {
+    // `{:?}` escapes newlines. The error text can come from the remote PACS,
+    // and must not be able to forge a log line.
+    warn!(
+        operation = "store",
+        "C-STORE to {} failed: {:?}",
+        remote_node_label(remote_node),
+        error.to_string()
+    );
+    STORE_FAILED_MESSAGE.to_string()
+}
+
+/// The backend response for a failed C-ECHO, C-FIND, C-GET or C-MOVE.
 ///
 /// Any endpoint may send this JSON to its client, so `error` holds a fixed
 /// message. The raw error names hosts, ports and AE titles. It is logged here
@@ -1557,14 +1599,19 @@ fn backend_response_status(normalized: Option<&Value>) -> (u16, Option<HashMap<S
 /// such as `dicomweb_bridge` can detect the failure.
 fn dimse_failure_response(operation: &str, error: &dyn std::fmt::Display) -> Value {
     let message = match operation {
+        "echo" => "C-ECHO failed",
         "find" => "C-FIND failed",
         "get" => "C-GET failed",
         "move" => "C-MOVE failed",
         _ => "DIMSE operation failed",
     };
+    // `{:?}` escapes newlines. The error text can come from the remote PACS,
+    // and must not be able to forge a log line.
     warn!(
         operation = operation,
-        "DIMSE {} failed: {}", operation, error
+        "DIMSE {} failed: {:?}",
+        operation,
+        error.to_string()
     );
     serde_json::json!({
         "operation": operation,
@@ -2334,7 +2381,131 @@ mod tests {
             entry
         );
         assert!(entry["sop_class_uid"].is_string(), "entry: {}", entry);
-        assert!(entry["error"].is_string(), "entry: {}", entry);
+        assert_eq!(entry["error"], STORE_FAILED_MESSAGE, "entry: {}", entry);
+        assert_eq!(
+            result["errors"][0]["error"], STORE_FAILED_MESSAGE,
+            "{}",
+            result
+        );
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
+    }
+
+    /// A port nothing listens on, so a DIMSE association cannot connect.
+    fn unused_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind a free port")
+            .local_addr()
+            .expect("local address")
+            .port()
+    }
+
+    fn leak_test_backend(aet: &str, port: u16) -> DicomScuBackend {
+        DicomScuBackend {
+            local_aet: Some("LEAK_SCU".to_string()),
+            aet: Some(aet.to_string()),
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            use_tls: None,
+        }
+    }
+
+    /// Any endpoint may send a backend response to its client, so the response
+    /// must not name the remote node or carry the SCU error text.
+    fn assert_names_no_remote_node(body: &Value, aet: &str, port: u16) {
+        for key in ["remote_aet", "host", "port"] {
+            assert!(body.get(key).is_none(), "body has {:?}: {}", key, body);
+        }
+        let text = body.to_string();
+        for leaked in [
+            aet.to_string(),
+            "127.0.0.1".to_string(),
+            format!(":{}", port),
+            "connect".to_string(),
+        ] {
+            assert!(!text.contains(&leaked), "body leaks {:?}: {}", leaked, text);
+        }
+    }
+
+    async fn run_backend(backend: &DicomScuBackend, mut env: RequestEnvelope<Vec<u8>>) -> Value {
+        backend
+            .handle_backend_request(&mut env, &opts())
+            .await
+            .expect("the backend answers")
+            .normalized_data
+            .expect("a JSON response")
+    }
+
+    #[tokio::test]
+    async fn test_echo_success_body_names_no_remote_node() {
+        let (port, _received, _storage_dir) = start_recording_pacs().await;
+        let backend = leak_test_backend("STOW_PACS", port);
+
+        let result = run_backend(&backend, make_envelope("/echo")).await;
+
+        assert_eq!(result["operation"], "echo", "{}", result);
+        assert_eq!(result["success"], true, "{}", result);
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_echo_failure_body_names_no_remote_node() {
+        let port = unused_port();
+        let backend = leak_test_backend("LEAK_PACS", port);
+
+        let result = run_backend(&backend, make_envelope("/echo")).await;
+
+        assert_eq!(result["operation"], "echo", "{}", result);
+        assert_eq!(result["success"], false, "{}", result);
+        assert_eq!(result["error"], "C-ECHO failed", "{}", result);
+        assert_names_no_remote_node(&result, "LEAK_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_single_body_store_success_names_no_remote_node() {
+        let (port, received, _storage_dir) = start_recording_pacs().await;
+        let backend = leak_test_backend("STOW_PACS", port);
+        let mut env = make_envelope("/store");
+        env.original_data = sample_part10();
+
+        let result = run_backend(&backend, env).await;
+
+        assert_eq!(result["success"], true, "{}", result);
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_single_body_store_failure_names_no_remote_node() {
+        let port = unused_port();
+        let backend = leak_test_backend("LEAK_PACS", port);
+        let mut env = make_envelope("/store");
+        env.original_data = sample_part10();
+
+        let result = run_backend(&backend, env).await;
+
+        assert_eq!(result["success"], false, "{}", result);
+        assert_eq!(result["error"], STORE_FAILED_MESSAGE, "{}", result);
+        let entry = &result["results"][0];
+        assert_eq!(entry["error"], STORE_FAILED_MESSAGE, "entry: {}", entry);
+        // The STOW-RS response still gets its Failure Reason and UIDs.
+        assert_eq!(entry["failure_reason"], 272, "entry: {}", entry);
+        assert_eq!(entry["sop_instance_uid"], sample_sop_instance_uid());
+        assert_names_no_remote_node(&result, "LEAK_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_stow_parts_success_body_names_no_remote_node() {
+        let (port, _received, _storage_dir) = start_recording_pacs().await;
+        let backend = leak_test_backend("STOW_PACS", port);
+        let mut env = make_envelope("/store");
+        env.normalized_data = Some(serde_json::json!({
+            "dicom_store_parts": [b64(&sample_part10())]
+        }));
+
+        let result = run_backend(&backend, env).await;
+
+        assert_eq!(result["success"], true, "{}", result);
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
     }
 
     /// One Implicit VR Little Endian element.
@@ -2555,6 +2726,7 @@ mod tests {
     fn test_dimse_failure_response_hides_the_raw_error() {
         let raw = "association to PACS_AET at 10.1.2.3:104 refused";
         for (op, message) in [
+            ("echo", "C-ECHO failed"),
             ("find", "C-FIND failed"),
             ("get", "C-GET failed"),
             ("move", "C-MOVE failed"),
