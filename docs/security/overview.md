@@ -2,7 +2,7 @@
 title: Security
 description: Gateway authentication, Runbeam Cloud authorisation, and secret handling.
 status: active
-updated: 2026-10-24
+updated: 2026-11-09
 type: Security
 ---
 
@@ -57,6 +57,10 @@ No shared secret is involved. Harmony needs network access to the issuer's JWKS 
 - **Token Transmission**: JWT tokens only sent in Authorization headers
 - **Error Handling**: `/authorize` returns the underlying error text to the client, for example `Invalid or expired token: <details>` and `Authorization failed: <details>`. Restrict access to the management network.
 - **Rate Limiting**: Runbeam Cloud enforces rate limits on authorization endpoint
+
+## Host Paths
+
+Harmony never opens a file or folder named in request or response data. A path on the Harmony host travels inside the process, in a value that only the code that created the file can build. A body key such as `file` or `folder_path` is ignored. See [ADR 0001](../adr/0001-in-process-values.md).
 
 ## Managing Secrets
 
