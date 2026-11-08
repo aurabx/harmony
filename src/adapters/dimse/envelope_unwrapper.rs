@@ -16,7 +16,7 @@ use serde_json::Value;
 /// Result of unwrapping an envelope - either DICOM JSON objects or binary data.
 ///
 /// A C-GET or C-MOVE folder is not unwrapped from JSON. It travels on
-/// `ResponseEnvelope::retrieved_folder`, so a response body cannot name a
+/// `ResponseInProcess::retrieved_folder`, so a response body cannot name a
 /// local folder.
 #[derive(Debug)]
 pub enum UnwrappedContent {

@@ -278,7 +278,7 @@ impl DICOMwebToDICOMMiddleware {
 
     /// Reads every file in the folder a DIMSE retrieve wrote.
     ///
-    /// `folder` comes from `ResponseEnvelope::retrieved_folder`, never from
+    /// `folder` comes from `ResponseInProcess::retrieved_folder`, never from
     /// the response body.
     fn read_instance_bytes(folder: &Path) -> Result<Vec<Vec<u8>>, InstanceReadError> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
@@ -1327,7 +1327,7 @@ impl Middleware for DICOMwebToDICOMMiddleware {
         {
             // Only the backend sets retrieved_folder. A folder_path key in the
             // response body is ignored, since any upstream can write one.
-            if let Some(folder) = envelope.retrieved_folder.clone() {
+            if let Some(folder) = envelope.in_process.retrieved_folder.clone() {
                 match Self::read_instance_bytes(folder.path()) {
                     Ok(parts) => {
                         let (boundary, body_bytes) = Self::build_multipart(parts);
@@ -1394,7 +1394,7 @@ impl Middleware for DICOMwebToDICOMMiddleware {
                 "image/jpeg"
             };
 
-            if let Some(folder) = envelope.retrieved_folder.clone() {
+            if let Some(folder) = envelope.in_process.retrieved_folder.clone() {
                 // Parse instance UID and frame numbers from path
                 let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
                 // expected: studies/{study}/series/{series}/instances/{instance}/frames/{frames}
@@ -1835,7 +1835,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         // Process through the right-side middleware
@@ -2062,7 +2062,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let result = bridge.right(envelope).await;
@@ -2221,7 +2221,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let result = bridge.right(envelope).await;
@@ -2292,7 +2292,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let result = bridge.right(envelope).await;
@@ -2360,9 +2360,11 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: Some(crate::models::envelope::envelope::RetrievedFolder::new(
-                folder.path().to_path_buf(),
-            )),
+            in_process: crate::models::envelope::envelope::ResponseInProcess {
+                retrieved_folder: Some(crate::models::envelope::envelope::RetrievedFolder::new(
+                    folder.path().to_path_buf(),
+                )),
+            },
         };
 
         let result = bridge.right(envelope).await;
@@ -2429,7 +2431,7 @@ mod tests {
                 ]
             })),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         // 4. Pass through right() — should dispatch on Command to produce QIDO response
@@ -2496,7 +2498,7 @@ mod tests {
                 "image_data": "mock_rendered_content"
             })),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         // 4. Pass through right() — rendered response should pass through untransformed
@@ -2559,7 +2561,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let result = bridge.right(envelope).await.unwrap();
@@ -2972,7 +2974,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         }
     }
 
@@ -3051,7 +3053,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         }
     }
 
@@ -3273,9 +3275,9 @@ mod tests {
         mut envelope: ResponseEnvelope<Value>,
         folder: &Path,
     ) -> ResponseEnvelope<Value> {
-        envelope.retrieved_folder = Some(crate::models::envelope::envelope::RetrievedFolder::new(
-            folder.to_path_buf(),
-        ));
+        envelope.in_process.retrieved_folder = Some(
+            crate::models::envelope::envelope::RetrievedFolder::new(folder.to_path_buf()),
+        );
         envelope
     }
 

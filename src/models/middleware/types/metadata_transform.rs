@@ -525,7 +525,7 @@ mod tests {
             original_data: left_result.original_data,
             normalized_data: left_result.normalized_data,
             normalized_snapshot: left_result.normalized_snapshot,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         // Right should apply transform

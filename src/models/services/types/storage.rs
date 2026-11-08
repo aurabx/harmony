@@ -620,7 +620,7 @@ impl ServiceHandler<Value> for StorageBackend {
             let content = self.write_content(options).map_err(Error::from)?;
             let path = self.resolve_write_path(pattern, &envelope)?;
 
-            match (content, envelope.local_instance.as_ref()) {
+            match (content, envelope.in_process.local_instance.as_ref()) {
                 (WriteContent::DicomPart10, Some(local)) => {
                     Self::copy_local_instance(Arc::clone(&store), &path, local.path()).await?;
                 }
@@ -1074,9 +1074,9 @@ mod tests {
 
     fn local_instance_envelope(file: &std::path::Path) -> RequestEnvelope<Vec<u8>> {
         let mut envelope = store_envelope(serde_json::json!({ "file": "/etc/passwd" }));
-        envelope.local_instance = Some(crate::models::envelope::envelope::LocalInstanceFile::new(
-            file.to_path_buf(),
-        ));
+        envelope.in_process.local_instance = Some(
+            crate::models::envelope::envelope::LocalInstanceFile::new(file.to_path_buf()),
+        );
         envelope
     }
 

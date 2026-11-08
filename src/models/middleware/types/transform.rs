@@ -453,7 +453,7 @@ mod tests {
             original_data: req.original_data,
             normalized_data: req.normalized_data,
             normalized_snapshot: req.normalized_snapshot,
-            retrieved_folder: None,
+            in_process: Default::default(),
         }
     }
 

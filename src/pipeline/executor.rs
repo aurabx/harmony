@@ -476,7 +476,7 @@ impl PipelineExecutor {
 
         // Middleware never sees the endpoint's local file, so it cannot read
         // it or swap it. It goes back on the envelope for the backend.
-        let local_instance = envelope.local_instance.take();
+        let local_instance = envelope.in_process.local_instance.take();
 
         // Convert to JSON envelope for middleware processing. `json_value` is
         // also kept as the baseline that tells us whether any middleware
@@ -566,7 +566,7 @@ impl PipelineExecutor {
             .normalized_snapshot(processed_json_envelope.normalized_snapshot)
             .build()
             .expect("Failed to build processed_envelope");
-        processed_envelope.local_instance = local_instance;
+        processed_envelope.in_process.local_instance = local_instance;
 
         Ok(processed_envelope)
     }
@@ -1315,7 +1315,7 @@ mod tests {
             .normalized_data(Some(body))
             .build()
             .unwrap();
-        envelope.local_instance = Some(LocalInstanceFile::new(
+        envelope.in_process.local_instance = Some(LocalInstanceFile::new(
             "/var/harmony/dimse/instance.dcm".into(),
         ));
 
@@ -1323,7 +1323,7 @@ mod tests {
             PipelineExecutor::process_incoming_middleware(envelope, "store", &pipeline, &config)
                 .await
                 .unwrap();
-        processed.local_instance.is_some()
+        processed.in_process.local_instance.is_some()
     }
 
     #[tokio::test]

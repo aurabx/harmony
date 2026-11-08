@@ -411,7 +411,7 @@ mod tests {
             original_data: body.clone(),
             normalized_data: Some(body),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let (log, _guard) = crate::logging::test_capture::capture_debug();

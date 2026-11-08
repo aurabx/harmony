@@ -400,7 +400,7 @@ impl PipelineQueryProvider {
             .build_protocol_envelope(ctx.clone(), options)
             .await
             .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
-        request_envelope.local_instance = local_instance;
+        request_envelope.in_process.local_instance = local_instance;
 
         // Get pipeline configuration
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
@@ -663,7 +663,7 @@ impl PipelineQueryProvider {
 
     /// True when the pipeline's backend copies the adapter's file itself: a
     /// `storage` backend with `content = "dicom_part10"`. It gets the file as
-    /// `RequestEnvelope::local_instance` and streams it, so a large instance
+    /// `RequestInProcess::local_instance` and streams it, so a large instance
     /// is never held in memory.
     fn store_attaches_local_instance(
         pipeline: &crate::models::pipelines::config::Pipeline,
@@ -857,7 +857,7 @@ impl PipelineQueryProvider {
 
         // The backend's own record of a C-GET or C-MOVE folder. A body can
         // never name a folder: any upstream can write a body.
-        let retrieved_folder = response.retrieved_folder.clone();
+        let retrieved_folder = response.in_process.retrieved_folder.clone();
 
         // Try to parse response body as JSON
         let json_data = if let Some(normalized) = response.normalized_data {
@@ -2363,9 +2363,9 @@ module = ""
             None,
             None,
         );
-        envelope.retrieved_folder = Some(crate::models::envelope::envelope::RetrievedFolder::new(
-            folder.0.clone(),
-        ));
+        envelope.in_process.retrieved_folder = Some(
+            crate::models::envelope::envelope::RetrievedFolder::new(folder.0.clone()),
+        );
         // The executor's JSON round trip must keep the folder.
         let envelope = envelope
             .to_json()

@@ -41,7 +41,8 @@ pub struct ContentMetadata {
 ///
 /// Only code in this crate can create one, and serde never reads or writes
 /// it. So a client cannot point a backend at a file on this host. Backends
-/// read the instance from here instead of from a path in the request body.
+/// read the instance from [`RequestInProcess`] instead of from a path in the
+/// request body.
 #[derive(Debug, Clone)]
 pub struct LocalInstanceFile {
     path: PathBuf,
@@ -80,9 +81,26 @@ pub struct RequestEnvelope<T> {
     /// Only populated when transform middleware is used to preserve original state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normalized_snapshot: Option<serde_json::Value>,
-    /// The local copy of the request's DICOM instance, if the endpoint made
-    /// one. The executor hides it from middleware.
+    /// Values that only code in this process sets. See [`RequestInProcess`].
     #[serde(skip)]
+    pub in_process: RequestInProcess,
+}
+
+/// Request values that only code in this process can set.
+///
+/// Serde never reads or writes this, and each value in it has a crate-only
+/// constructor. So no request body, header or transform can fill it. Code
+/// that needs a host path or another in-process fact reads it from here,
+/// never from `normalized_data` or `original_data`.
+///
+/// Add a new value of this kind here rather than as a new envelope field.
+/// The executor then carries it across the middleware chain with no extra
+/// code.
+#[derive(Debug, Clone, Default)]
+pub struct RequestInProcess {
+    /// The local copy of the request's DICOM instance, if the endpoint made
+    /// one. Middleware can read it. The executor gives the backend its own
+    /// copy, so middleware cannot replace it.
     pub local_instance: Option<LocalInstanceFile>,
 }
 
@@ -241,9 +259,20 @@ pub struct ResponseEnvelope<T> {
     /// Snapshot of normalized_data before any transform middleware is applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normalized_snapshot: Option<serde_json::Value>,
+    /// Values that only code in this process sets. See [`ResponseInProcess`].
+    #[serde(skip)]
+    pub in_process: ResponseInProcess,
+}
+
+/// Response values that only code in this process can set.
+///
+/// Serde never reads or writes this, and each value in it has a crate-only
+/// constructor. So a backend response body cannot fill it. Add a new value
+/// of this kind here rather than as a new envelope field.
+#[derive(Debug, Clone, Default)]
+pub struct ResponseInProcess {
     /// The local folder a DIMSE C-GET or C-MOVE wrote its instances to, if
     /// the backend made one.
-    #[serde(skip)]
     pub retrieved_folder: Option<RetrievedFolder>,
 }
 
@@ -287,7 +316,7 @@ where
             original_data,
             normalized_data,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: RequestInProcess::default(),
         }
     }
 
@@ -586,7 +615,7 @@ where
             original_data,
             normalized_data,
             normalized_snapshot: self.normalized_snapshot,
-            local_instance: None,
+            in_process: RequestInProcess::default(),
         })
     }
 }
@@ -627,7 +656,7 @@ impl<T> ResponseEnvelope<T> {
             original_data,
             normalized_data: None,
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: ResponseInProcess::default(),
         }
     }
 
@@ -653,7 +682,7 @@ impl<T> ResponseEnvelope<T> {
             original_data,
             normalized_data: None,
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: ResponseInProcess::default(),
         }
     }
 }
@@ -674,7 +703,7 @@ impl ResponseEnvelope<Vec<u8>> {
                     original_data: existing_normalized.clone(),
                     normalized_data: Some(existing_normalized),
                     normalized_snapshot: self.normalized_snapshot,
-                    retrieved_folder: self.retrieved_folder,
+                    in_process: self.in_process,
                 });
             }
             // Body is not empty - parse it and preserve normalized_data separately
@@ -706,7 +735,7 @@ impl ResponseEnvelope<Vec<u8>> {
                 original_data: binary_wrapper.clone(),
                 normalized_data: Some(binary_wrapper),
                 normalized_snapshot: self.normalized_snapshot,
-                retrieved_folder: self.retrieved_folder,
+                in_process: self.in_process,
             });
         }
 
@@ -726,7 +755,7 @@ impl ResponseEnvelope<Vec<u8>> {
                 original_data: original_json,
                 normalized_data: self.normalized_data,
                 normalized_snapshot: self.normalized_snapshot,
-                retrieved_folder: self.retrieved_folder,
+                in_process: self.in_process,
             });
         }
 
@@ -758,7 +787,7 @@ impl ResponseEnvelope<Vec<u8>> {
             original_data: original_json,
             normalized_data: final_normalized,
             normalized_snapshot: self.normalized_snapshot,
-            retrieved_folder: self.retrieved_folder,
+            in_process: self.in_process,
         })
     }
 }
@@ -777,7 +806,7 @@ impl ResponseEnvelope<serde_json::Value> {
                         original_data: bytes,
                         normalized_data: self.normalized_data,
                         normalized_snapshot: self.normalized_snapshot,
-                        retrieved_folder: self.retrieved_folder,
+                        in_process: self.in_process,
                     });
                 }
             }
@@ -794,7 +823,7 @@ impl ResponseEnvelope<serde_json::Value> {
                     original_data: bytes,
                     normalized_data: self.normalized_data,
                     normalized_snapshot: self.normalized_snapshot,
-                    retrieved_folder: self.retrieved_folder,
+                    in_process: self.in_process,
                 });
             }
         }
@@ -835,7 +864,7 @@ impl ResponseEnvelope<serde_json::Value> {
             original_data: body_bytes,
             normalized_data: self.normalized_data,
             normalized_snapshot: self.normalized_snapshot,
-            retrieved_folder: self.retrieved_folder,
+            in_process: self.in_process,
         })
     }
 }

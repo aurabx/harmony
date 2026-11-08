@@ -531,10 +531,11 @@ fn test_local_instance_is_never_read_from_json() {
             "query_params": {}, "cache_status": null, "metadata": {}
         },
         "normalized_data": null,
-        "local_instance": { "path": "/etc/passwd" }
+        "local_instance": { "path": "/etc/passwd" },
+        "in_process": { "local_instance": { "path": "/etc/passwd" } }
     });
 
     let envelope: RequestEnvelope<Vec<u8>> = serde_json::from_value(json).unwrap();
 
-    assert!(envelope.local_instance.is_none());
+    assert!(envelope.in_process.local_instance.is_none());
 }

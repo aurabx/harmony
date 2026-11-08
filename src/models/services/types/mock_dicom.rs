@@ -567,7 +567,7 @@ impl ServiceHandler<Value> for MockDicomEndpoint {
 
         // Set the response normalized_data from the backend result
         response_envelope.normalized_data = processed_envelope.normalized_data.clone();
-        response_envelope.retrieved_folder =
+        response_envelope.in_process.retrieved_folder =
             mock_retrieved_folder(&response_envelope.normalized_data);
 
         Ok(response_envelope)
