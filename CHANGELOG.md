@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Security
+- (AURA-2629) Upgrade `harmony-jolt` from 0.7.0 to 0.10.0. JOLT error messages no longer copy request body data, which Harmony logged at ERROR (AURA-2571). `shift` array indexes taken from the body are now bounded, so one request can no longer exhaust memory (AURA-2568). A modifier run is limited to about 64 MiB of copied data (AURA-2604). A `shift` run is limited to about 64 MiB of keys and ancestor values copied from the body, so a long string under a wildcard can no longer hold a worker for seconds (AURA-2570).
 - (AURA-2546) Upgrade `zip` to 9.x and `jmix-rs` to 0.3.3 for GHSA-m665-v7pm-7grj / CVE-2026-115905. Also move `quick-xml` to 0.41, `object_store` to 0.14 and `time` to 0.3.55 to clear their RustSec advisories.
 - (AURA-2546) `POST /api/jmix` now rejects archives with symlinks, duplicate or conflicting names, absolute or drive-style paths, or mismatched local and central headers. Before, it stripped absolute paths and wrote symlink entries as plain files.
 
@@ -13,6 +14,7 @@
 - (AURA-2433) `forward_authorization` backend option. Set it to `true` to pass the client's `Authorization` header to the upstream when the backend has no authentication of its own. See docs/configuration/backends.md.
 
 ### Changed
+- (AURA-2629) Breaking: JOLT behaviour follows harmony-jolt 0.8 to 0.10, which match Java JOLT more closely. A large `shift` or modifier transform that used to succeed can now fail when it passes the 64 MiB copy limit. `default` now writes array literals as arrays, where it wrote objects with index keys, and replaces `null` input values. `default` on a `null` result now returns the defaults, so a response spec whose `shift` matches nothing forwards the defaults instead of `null`. `modify-default-beta` and `modify-define-beta` no longer overwrite existing values. `@(n,...)` is an error when level `n` is missing from the input. `default` writes an empty object for an empty-object spec value, so `metadata_set_command.json` now sets `command.params` to `{}`. `remove` treats `*` in a key as a wildcard. In modifier specs, `*` walks arrays and literal keys run before `*`. The `fhir_to_dicom_params.json` sample now writes `"Value": []` for unset tags, where it wrote only `vr`. The C-FIND path treats both as return keys, so its queries do not change. See the harmony-jolt CHANGELOG for the full list.
 - (AURA-2546) Building Harmony now requires Rust 1.88 or later.
 - (AURA-2546) Extracted upload files are owner-only: directories 0700 and files 0600. Permissions stored in an upload are ignored.
 - (AURA-2546) `POST /api/jmix` now rejects an archive with more than 1,000,000 entries, more than 256 GiB of declared uncompressed data, or an entry path over 4,096 bytes.
