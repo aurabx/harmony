@@ -4,8 +4,9 @@
 //! single DICOM instance. Building a JMIX envelope requires the whole
 //! study to be on disk, so this middleware acts as an accumulator:
 //!
-//! * `left()` on a C-STORE envelope copies the DICOM instance file into a
-//!   per-study staging folder under `<storage>/jmix-staging/<studyUid>/`,
+//! * `left()` on a C-STORE envelope links or copies the DIMSE adapter's
+//!   instance file (`RequestInProcess::local_instance`) into a per-study
+//!   staging folder under `<storage>/jmix-staging/<studyUid>/`,
 //!   records the study's activity in a process-wide registry, and asks
 //!   the executor to skip the backend by setting `skip_backends=true`.
 //! * A background task, spawned on first use, scans the registry and
@@ -177,9 +178,9 @@ impl Middleware for DimseToJmixMiddleware {
         &self,
         mut envelope: RequestEnvelope<Value>,
     ) -> Result<RequestEnvelope<Value>, Error> {
-        // Only C-STORE envelopes carry the {command, dataset, file} body
-        // that this middleware knows how to stage. Anything else passes
-        // through unchanged so the middleware can sit in a mixed pipeline.
+        // Only C-STORE envelopes carry an instance to stage. Anything else
+        // passes through unchanged so the middleware can sit in a mixed
+        // pipeline.
         if !is_cstore_envelope(&envelope) {
             return Ok(envelope);
         }
@@ -190,11 +191,16 @@ impl Middleware for DimseToJmixMiddleware {
             .cloned()
             .unwrap_or_else(|| envelope.original_data.clone());
 
-        let file_path = body
-            .get("file")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::from("dimse_to_jmix: C-STORE envelope missing 'file' field"))?
-            .to_string();
+        // Only the DIMSE adapter sets the local instance, so a request body
+        // can never name the file staged here.
+        let src = envelope
+            .in_process
+            .local_instance
+            .as_ref()
+            .map(|local| local.path().to_path_buf())
+            .ok_or_else(|| {
+                Error::from("dimse_to_jmix: C-STORE envelope has no DIMSE adapter instance")
+            })?;
 
         let study_uid = extract_study_uid(&envelope, &body).ok_or_else(|| {
             Error::from(
@@ -212,28 +218,14 @@ impl Middleware for DimseToJmixMiddleware {
             ))
         })?;
 
-        let src = PathBuf::from(&file_path);
         let file_name = src.file_name().map(|n| n.to_owned()).ok_or_else(|| {
             Error::from(format!(
                 "dimse_to_jmix: source file has no basename: {}",
-                file_path
+                src.display()
             ))
         })?;
         let dst = study_dir.join(&file_name);
-        // Prefer rename because the source is a per-instance temp file.
-        // Fall back to copy when the source and destination live on
-        // different filesystems.
-        if let Err(_e) = std::fs::rename(&src, &dst) {
-            std::fs::copy(&src, &dst).map_err(|e| {
-                Error::from(format!(
-                    "dimse_to_jmix: copy {} to {}: {}",
-                    src.display(),
-                    dst.display(),
-                    e
-                ))
-            })?;
-            let _ = std::fs::remove_file(&src);
-        }
+        stage_instance(&src, &dst)?;
 
         // Capture the upstream URL on the first C-STORE for the study.
         // The executor placed the resolved backend base_url on
@@ -311,6 +303,25 @@ impl Middleware for DimseToJmixMiddleware {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Put the adapter's instance at `dst` without moving `src`.
+///
+/// The DIMSE adapter owns `src` and deletes it when the C-STORE ends. A hard
+/// link costs nothing on the same filesystem and survives that delete. A
+/// copy covers the case where the staging folder is on another filesystem.
+fn stage_instance(src: &Path, dst: &Path) -> Result<(), Error> {
+    if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map(|_| ()).map_err(|e| {
+        Error::from(format!(
+            "dimse_to_jmix: copy {} to {}: {}",
+            src.display(),
+            dst.display(),
+            e
+        ))
+    })
+}
 
 fn is_cstore_envelope(envelope: &RequestEnvelope<Value>) -> bool {
     use crate::models::envelope::command::Operation;
@@ -882,9 +893,8 @@ mod tests {
         let body = serde_json::json!({
             "command": {"message_id": 1, "priority": "MEDIUM", "direction": "REQUEST"},
             "dataset": {"0020000D": {"vr": "UI", "Value": [study_uid]}},
-            "file": file_path,
         });
-        RequestEnvelope::builder()
+        let mut envelope = RequestEnvelope::builder()
             .method("store")
             .uri("dimse://scp/store")
             .headers(HashMap::new())
@@ -903,7 +913,11 @@ mod tests {
             .normalized_data(Some(body))
             .normalized_snapshot(None)
             .build()
-            .expect("build envelope")
+            .expect("build envelope");
+        envelope.in_process.local_instance = Some(
+            crate::models::envelope::envelope::LocalInstanceFile::new(PathBuf::from(file_path)),
+        );
+        envelope
     }
 
     /// Write a real sample DICOM file into a staging area jmix_rs can accept.
@@ -1093,6 +1107,83 @@ mod tests {
             2,
             "each study should produce its own package"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn staging_leaves_the_adapter_instance_in_place() {
+        reset_storage();
+        clear_registry_for_test();
+        let storage = create_test_storage("dtj-in-place");
+        set_storage(storage.clone());
+        let dimse_dir = storage.ensure_dir_str("dimse").expect("dimse dir");
+        let temp_file = dimse_dir.join("CT.1.1.dcm");
+        seed_instance(&temp_file);
+
+        let mw = DimseToJmixMiddleware::new(DimseToJmixConfig {
+            idle_ms: 0,
+            sweep_interval_ms: 10_000,
+            ..DimseToJmixConfig::default()
+        });
+        mw.left(cstore_envelope(
+            &temp_file.to_string_lossy(),
+            "1.2.3.4.in-place",
+            "",
+        ))
+        .await
+        .expect("stage");
+
+        assert!(
+            temp_file.exists(),
+            "the DIMSE adapter owns and removes its own file"
+        );
+        let staged = storage
+            .subpath_str("jmix-staging")
+            .join(sanitise_uid("1.2.3.4.in-place"))
+            .join("CT.1.1.dcm");
+        assert!(staged.exists(), "staged at {}", staged.display());
+        clear_registry_for_test();
+    }
+
+    /// A request from an HTTP endpoint can carry a `Store` command and any
+    /// JSON body. A `file` path in that body must never be moved or staged.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn never_stages_a_file_named_in_the_body() {
+        reset_storage();
+        clear_registry_for_test();
+        let storage = create_test_storage("dtj-body-file");
+        set_storage(storage.clone());
+        let victim_dir = storage.ensure_dir_str("victim").expect("victim dir");
+        let victim = victim_dir.join("secret.dcm");
+        seed_instance(&victim);
+
+        let mut envelope = cstore_envelope("/unused", "1.2.3.4.body-file", "");
+        envelope.in_process.local_instance = None;
+        let body = serde_json::json!({
+            "file": victim.to_string_lossy(),
+            "dataset": {"0020000D": {"Value": ["1.2.3.4.body-file"]}},
+        });
+        envelope.original_data = body.clone();
+        envelope.normalized_data = Some(body);
+
+        let mw = DimseToJmixMiddleware::new(DimseToJmixConfig {
+            idle_ms: 0,
+            sweep_interval_ms: 10_000,
+            ..DimseToJmixConfig::default()
+        });
+        let err = mw.left(envelope).await.expect_err("no adapter instance");
+
+        assert!(
+            err.to_string().contains("no DIMSE adapter instance"),
+            "{err}"
+        );
+        assert!(victim.exists(), "the named file must not move");
+        let staged = storage
+            .subpath_str("jmix-staging")
+            .join(sanitise_uid("1.2.3.4.body-file"));
+        assert!(!staged.exists(), "nothing is staged");
+        assert!(REGISTRY.lock().unwrap().studies.is_empty());
     }
 
     /// Stage one instance under `study_uid`, then flush it with the log

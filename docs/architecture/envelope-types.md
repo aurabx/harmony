@@ -27,6 +27,7 @@ pub struct RequestEnvelope<T> {
     pub original_data: T,
     pub normalized_data: Option<serde_json::Value>,
     pub normalized_snapshot: Option<serde_json::Value>,
+    pub in_process: RequestInProcess,
 }
 ```
 
@@ -41,6 +42,7 @@ pub struct RequestEnvelope<T> {
 | `original_data` | `T` (generic) | Raw protocol payload (bytes, JSON, DICOM dataset, etc.) |
 | `normalized_data` | `Option<serde_json::Value>` | JSON representation of `original_data` |
 | `normalized_snapshot` | `Option<serde_json::Value>` | Pre-transform snapshot for debugging |
+| `in_process` | `RequestInProcess` | Values that only code in this process sets. See [In-process values](#in-process-values). |
 
 ### RequestDetails
 
@@ -128,7 +130,7 @@ pub struct ResponseEnvelope<T> {
     pub response_details: ResponseDetails,
     pub original_data: T,
     pub normalized_data: Option<serde_json::Value>,
-    pub retrieved_folder: Option<RetrievedFolder>,
+    pub in_process: ResponseInProcess,
 }
 ```
 
@@ -139,7 +141,23 @@ pub struct ResponseEnvelope<T> {
 | `response_details` | `ResponseDetails` | Status code, headers, metadata |
 | `original_data` | `T` (generic) | Response payload |
 | `normalized_data` | `Option<serde_json::Value>` | JSON representation of response |
-| `retrieved_folder` | `Option<RetrievedFolder>` | Local folder a `dicom_scu` C-GET or C-MOVE wrote its instances to. Only code in the crate can create one, and serde skips it, so no response body can set it. `dicomweb_bridge`, `jmix_builder` and the DIMSE SCP adapter read retrieved instances from here. |
+| `in_process` | `ResponseInProcess` | Values that only code in this process sets. See [In-process values](#in-process-values). |
+
+## In-process values
+
+Some values must never come from a request or a response body. A host path is the main case. Each envelope holds these in one bundle: `RequestInProcess` on the request and `ResponseInProcess` on the response.
+
+- Serde skips the bundle, so no JSON body can fill it.
+- Each value in it has a constructor that only code in this crate can call.
+- Code that needs such a value reads it from the bundle, never from `normalized_data` or `original_data`.
+- A new value of this kind goes into the bundle, not onto the envelope.
+
+| Bundle | Field | Type | Set by | Read by |
+|--------|-------|------|--------|---------|
+| `RequestInProcess` | `local_instance` | `Option<LocalInstanceFile>` | The DIMSE adapter, for each C-STORE instance it receives | `dicom_to_dicomweb`, `dimse_to_jmix`, and the `storage` backend with `content = "dicom_part10"` |
+| `ResponseInProcess` | `retrieved_folder` | `Option<RetrievedFolder>` | The `dicom_scu` backend, for each C-GET or C-MOVE | `dicomweb_bridge`, `jmix_builder` and the DIMSE SCP adapter |
+
+The executor gives the request middleware chain a copy of `RequestInProcess`, so middleware can read the local instance. The backend gets the executor's own copy, so middleware cannot point it at another file. If middleware rewrites the request body, the backend gets no local instance and uses the new body.
 
 ### ResponseDetails
 

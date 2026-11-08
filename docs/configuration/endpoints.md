@@ -2,7 +2,7 @@
 title: Endpoints
 description: Endpoint types (HTTP, FHIR, JMIX, DICOMweb, DIMSE) and their connection settings.
 status: active
-updated: 2026-10-25
+updated: 2026-11-08
 type: Configuration
 ---
 
@@ -312,19 +312,20 @@ When `enable_store` is set to `true`, Harmony accepts incoming DICOM objects (C-
     "priority": "MEDIUM",
     "direction": "REQUEST"
   },
-  "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } },
-  "file": "/path/to/storage/dimse/unique-id.dcm"
+  "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } }
 }
 ```
 
-`dataset` is the instance as DICOM JSON. `file` is the path of the stored
-Part 10 file on this host.
+`dataset` is the instance as DICOM JSON. The body holds no path on this host.
+The endpoint passes its stored copy of the Part 10 file to middleware and
+backends inside the process, so a request can never name a file. See
+[Envelope Types](../architecture/envelope-types.md#in-process-values).
 
 Two more keys are present when the pipeline's backend is `dicom_scu` (also
 under its legacy name `dicom`) or `dicom_scu_streaming`, or when it is `http_streaming_backend` behind the
 `dicom_to_http` middleware: `part10_b64`, the Part 10 file in base64, and
 `transfer_syntax_uid`. The two DICOM backends send the instance from
-`part10_b64` to the PACS. They never open the path in `file`. See
+`part10_b64` to the PACS. See
 [DICOM, Storage, and Echo Backends](backends-dicom-storage.md#dicom-scu-service-class-user) and
 [DICOM Streaming Services](../architecture/dicom-streaming-services.md#c-store-requests).
 
