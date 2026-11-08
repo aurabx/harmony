@@ -96,9 +96,8 @@ impl Middleware for JoltTransformMiddleware {
                     "target_details": envelope.target_details,
                 }
             });
-            // The JOLT `default` operation treats a null value as present.
-            // A null `command` would stop a spec from supplying one, so the
-            // key is left out when the request has no Command.
+            // The key is left out when the request has no Command, so a spec
+            // sees no `command` key and its `default` can supply one.
             if let Some(command) = &envelope.command {
                 transform_input["context"]["command"] = serde_json::json!(command);
             }

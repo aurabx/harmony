@@ -192,9 +192,8 @@ impl Middleware for MetadataTransformMiddleware {
                     "method": envelope.request_details.method,
                     "uri": envelope.request_details.uri,
                 });
-                // The JOLT `default` operation treats a null value as present.
-                // A null `command` would stop a spec from supplying one, so the
-                // key is left out when the request has no Command.
+                // The key is left out when the request has no Command, so a spec
+                // sees no `command` key and its `default` can supply one.
                 if let Some(command) = &envelope.command {
                     input_json["command"] = serde_json::json!(command);
                 }
