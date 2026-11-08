@@ -307,41 +307,43 @@ impl Middleware for DimseToJmixMiddleware {
 /// Put the adapter's instance at `dst` without moving `src`.
 ///
 /// The DIMSE adapter owns `src` and deletes it when the C-STORE ends. A hard
-/// link costs nothing on the same filesystem and survives that delete. A
-/// copy covers only the case where the staging folder is on another
-/// filesystem. Neither path follows or replaces anything already at `dst`.
+/// link costs nothing on the same filesystem and survives that delete. When
+/// linking fails, for example across filesystems or on a mount that has no
+/// hard links, a copy stands in. Neither path follows or replaces anything
+/// already at `dst`: `hard_link` refuses an existing `dst`, and the copy
+/// creates a new file.
 fn stage_instance(src: &Path, dst: &Path) -> Result<(), Error> {
     let link_error = match std::fs::hard_link(src, dst) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
-    if link_error.kind() != std::io::ErrorKind::CrossesDevices {
-        return Err(Error::from(format!(
-            "dimse_to_jmix: link {} to {}: {}",
-            src.display(),
-            dst.display(),
-            link_error
-        )));
-    }
     copy_to_new_file(src, dst).map_err(|e| {
         Error::from(format!(
-            "dimse_to_jmix: copy {} to {}: {}",
+            "dimse_to_jmix: link {} to {} failed ({}), then copy failed: {}",
             src.display(),
             dst.display(),
+            link_error,
             e
         ))
     })
 }
 
 /// Copy `src` into a file created at `dst`. Fails if anything, including a
-/// symlink, is already at `dst`.
+/// symlink, is already at `dst`. A failed copy removes its partial file, so
+/// the flush never packages a truncated instance.
 fn copy_to_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut reader = std::fs::File::open(src)?;
     let mut writer = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(dst)?;
-    std::io::copy(&mut reader, &mut writer)?;
+    if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        // The copy error is the one to report. A failed cleanup leaves the
+        // same partial file the copy error already describes.
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
     Ok(())
 }
 
