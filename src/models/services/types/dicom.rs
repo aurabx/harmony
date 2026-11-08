@@ -2431,6 +2431,7 @@ mod tests {
             .handle_backend_request(&mut env, &opts())
             .await
             .expect("the backend answers")
+            .envelope
             .normalized_data
             .expect("a JSON response")
     }
