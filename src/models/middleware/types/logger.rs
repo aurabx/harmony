@@ -517,6 +517,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: env.normalized_data.clone(),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
         let _ = mw.right(resp).await.unwrap();
     }
@@ -644,6 +645,7 @@ mod tests {
             original_data: json!({}),
             normalized_data: Some(json!({})),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
         assert!(mw_left.render_right(&resp).is_none());
     }

@@ -1,5 +1,5 @@
 use crate::config::config::ConfigError;
-use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope};
+use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope, RetrievedFolder};
 use crate::models::services::services::{ServiceHandler, ServiceType};
 use async_trait::async_trait;
 use axum::{body::Body, response::Response};
@@ -11,6 +11,9 @@ use crate::router::route_config::RouteConfig;
 use crate::utils::Error;
 use std::sync::OnceLock;
 use tracing::debug;
+
+/// Where the mock C-GET writes its instance.
+const MOCK_RETRIEVE_DIR: &str = "./tmp/mock_dicom_data";
 
 #[derive(Debug, Deserialize)]
 pub struct MockDicomEndpoint;
@@ -564,6 +567,8 @@ impl ServiceHandler<Value> for MockDicomEndpoint {
 
         // Set the response normalized_data from the backend result
         response_envelope.normalized_data = processed_envelope.normalized_data.clone();
+        response_envelope.retrieved_folder =
+            mock_retrieved_folder(&response_envelope.normalized_data);
 
         Ok(response_envelope)
     }
@@ -687,7 +692,7 @@ impl MockDicomEndpoint {
         debug!("[MOCK DICOM] C-GET Operation - Path: {}", path);
 
         // Create mock DICOM data directory and file
-        let mock_dir = std::path::Path::new("./tmp/mock_dicom_data");
+        let mock_dir = std::path::Path::new(MOCK_RETRIEVE_DIR);
         if let Err(e) = std::fs::create_dir_all(mock_dir) {
             debug!("[MOCK DICOM] Failed to create mock dir: {}", e);
             return serde_json::json!({
@@ -730,8 +735,7 @@ impl MockDicomEndpoint {
                         // Normal frame request - mock success
                         return serde_json::json!({
                             "operation": "get",
-                            "success": true,
-                            "folder_path": "./tmp/mock_dicom_data"
+                            "success": true
                         });
                     }
                 }
@@ -742,7 +746,6 @@ impl MockDicomEndpoint {
         serde_json::json!({
             "operation": "get",
             "success": true,
-            "folder_path": "./tmp/mock_dicom_data",
             "instances": [
                 {
                     "sop_instance_uid": MockDicomData::instance().series[0].instances[0].instance_uid,
@@ -803,6 +806,17 @@ impl MockDicomEndpoint {
         envelope.normalized_data = Some(result);
         Ok(envelope.clone())
     }
+}
+
+/// The mock's own successful C-GET result names its retrieve folder.
+///
+/// `normalized_data` here is the JSON this mock just generated, so a client
+/// cannot choose the folder.
+fn mock_retrieved_folder(normalized: &Option<Value>) -> Option<RetrievedFolder> {
+    let nd = normalized.as_ref()?;
+    let is_get = nd.get("operation").and_then(Value::as_str) == Some("get");
+    let succeeded = nd.get("success").and_then(Value::as_bool) == Some(true);
+    (is_get && succeeded).then(|| RetrievedFolder::new(MOCK_RETRIEVE_DIR.into()))
 }
 
 #[cfg(test)]

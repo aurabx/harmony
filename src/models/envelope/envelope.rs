@@ -241,6 +241,32 @@ pub struct ResponseEnvelope<T> {
     /// Snapshot of normalized_data before any transform middleware is applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normalized_snapshot: Option<serde_json::Value>,
+    /// The local folder a DIMSE C-GET or C-MOVE wrote its instances to, if
+    /// the backend made one.
+    #[serde(skip)]
+    pub retrieved_folder: Option<RetrievedFolder>,
+}
+
+/// A local folder that holds the instances a DIMSE C-GET or C-MOVE retrieved.
+/// The `dicom_scu` backend makes one for each retrieve.
+///
+/// Only code in this crate can create one, and serde never reads or writes
+/// it. So a backend response body cannot point middleware or adapters at a
+/// folder on this host. Code that reads retrieved instances reads the folder
+/// from here, never from a `folder_path` in the response body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrievedFolder {
+    path: PathBuf,
+}
+
+impl RetrievedFolder {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl<T> RequestEnvelope<T>
@@ -601,6 +627,7 @@ impl<T> ResponseEnvelope<T> {
             original_data,
             normalized_data: None,
             normalized_snapshot: None,
+            retrieved_folder: None,
         }
     }
 
@@ -626,6 +653,7 @@ impl<T> ResponseEnvelope<T> {
             original_data,
             normalized_data: None,
             normalized_snapshot: None,
+            retrieved_folder: None,
         }
     }
 }
@@ -646,6 +674,7 @@ impl ResponseEnvelope<Vec<u8>> {
                     original_data: existing_normalized.clone(),
                     normalized_data: Some(existing_normalized),
                     normalized_snapshot: self.normalized_snapshot,
+                    retrieved_folder: self.retrieved_folder,
                 });
             }
             // Body is not empty - parse it and preserve normalized_data separately
@@ -677,6 +706,7 @@ impl ResponseEnvelope<Vec<u8>> {
                 original_data: binary_wrapper.clone(),
                 normalized_data: Some(binary_wrapper),
                 normalized_snapshot: self.normalized_snapshot,
+                retrieved_folder: self.retrieved_folder,
             });
         }
 
@@ -696,6 +726,7 @@ impl ResponseEnvelope<Vec<u8>> {
                 original_data: original_json,
                 normalized_data: self.normalized_data,
                 normalized_snapshot: self.normalized_snapshot,
+                retrieved_folder: self.retrieved_folder,
             });
         }
 
@@ -727,6 +758,7 @@ impl ResponseEnvelope<Vec<u8>> {
             original_data: original_json,
             normalized_data: final_normalized,
             normalized_snapshot: self.normalized_snapshot,
+            retrieved_folder: self.retrieved_folder,
         })
     }
 }
@@ -745,6 +777,7 @@ impl ResponseEnvelope<serde_json::Value> {
                         original_data: bytes,
                         normalized_data: self.normalized_data,
                         normalized_snapshot: self.normalized_snapshot,
+                        retrieved_folder: self.retrieved_folder,
                     });
                 }
             }
@@ -761,6 +794,7 @@ impl ResponseEnvelope<serde_json::Value> {
                     original_data: bytes,
                     normalized_data: self.normalized_data,
                     normalized_snapshot: self.normalized_snapshot,
+                    retrieved_folder: self.retrieved_folder,
                 });
             }
         }
@@ -801,6 +835,7 @@ impl ResponseEnvelope<serde_json::Value> {
             original_data: body_bytes,
             normalized_data: self.normalized_data,
             normalized_snapshot: self.normalized_snapshot,
+            retrieved_folder: self.retrieved_folder,
         })
     }
 }

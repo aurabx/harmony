@@ -240,6 +240,7 @@ mod tests {
             original_data: json!({"response": "data"}),
             normalized_data: Some(json!({"result": "success"})),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = middleware.right(envelope.clone()).await.unwrap();
@@ -265,6 +266,7 @@ mod tests {
             original_data: json!({"response": "data"}),
             normalized_data: Some(json!({"result": "success"})),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = middleware.right(envelope.clone()).await.unwrap();

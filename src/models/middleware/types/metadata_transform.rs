@@ -526,6 +526,7 @@ mod tests {
             original_data: left_result.original_data,
             normalized_data: left_result.normalized_data,
             normalized_snapshot: left_result.normalized_snapshot,
+            retrieved_folder: None,
         };
 
         // Right should apply transform

@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+mod retrieve_folder;
+use retrieve_folder::retrieve_folder;
+
 fn load_config_from_str(toml: &str) -> Result<Config, ConfigError> {
     let config: Config = toml::from_str(toml).expect("TOML parse error");
     config.validate()?;
@@ -223,14 +226,11 @@ async fn dicom_get_with_dcmqrscp() {
         .expect("missing folder_id");
     assert!(!folder_id.is_empty(), "folder_id should not be empty");
 
-    let folder_path = json
-        .get("folder_path")
-        .and_then(|v| v.as_str())
-        .expect("missing folder_path");
+    let folder_path = retrieve_folder(&json);
     assert!(
-        std::path::Path::new(folder_path).exists(),
-        "folder_path does not exist: {}",
-        folder_path
+        folder_path.exists(),
+        "retrieve folder does not exist: {}",
+        folder_path.display()
     );
 
     let file_count = json

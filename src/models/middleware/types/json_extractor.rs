@@ -232,6 +232,7 @@ mod tests {
             original_data: json!({"response": "data"}),
             normalized_data: Some(normalized_data.clone()),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = middleware.right(envelope).await.unwrap();

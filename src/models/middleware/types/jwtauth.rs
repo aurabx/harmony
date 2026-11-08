@@ -813,6 +813,7 @@ mod tests {
             original_data: request_env.original_data,
             normalized_data: request_env.normalized_data,
             normalized_snapshot: request_env.normalized_snapshot,
+            retrieved_folder: None,
         };
 
         let result = middleware.right(envelope).await;

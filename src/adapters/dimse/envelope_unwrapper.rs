@@ -13,15 +13,17 @@
 
 use serde_json::Value;
 
-/// Result of unwrapping an envelope - either DICOM JSON objects, binary data, or file paths
+/// Result of unwrapping an envelope - either DICOM JSON objects or binary data.
+///
+/// A C-GET or C-MOVE folder is not unwrapped from JSON. It travels on
+/// `ResponseEnvelope::retrieved_folder`, so a response body cannot name a
+/// local folder.
 #[derive(Debug)]
 pub enum UnwrappedContent {
     /// One or more DICOM JSON objects ready for conversion
     DicomJson(Vec<Value>),
     /// Binary DICOM Part10 data (already decoded from base64)
     Binary(Vec<u8>),
-    /// Path to a folder containing DICOM files (for C-GET/C-MOVE results)
-    FolderPath(std::path::PathBuf),
     /// No content (empty response)
     Empty,
 }
@@ -38,20 +40,6 @@ pub fn unwrap_response(json_data: &Value) -> UnwrappedContent {
     if let Some(obj) = json_data.as_object() {
         if obj.is_empty() {
             return UnwrappedContent::Empty;
-        }
-    }
-
-    // Check for folder_path (C-GET/C-MOVE results with files on disk)
-    if let Some(folder_path) = json_data.get("folder_path").and_then(|v| v.as_str()) {
-        let path = std::path::PathBuf::from(folder_path);
-        if path.exists() && path.is_dir() {
-            tracing::debug!("envelope_unwrapper: found 'folder_path' key: {:?}", path);
-            return UnwrappedContent::FolderPath(path);
-        } else {
-            tracing::warn!(
-                "envelope_unwrapper: folder_path does not exist or is not a directory: {:?}",
-                path
-            );
         }
     }
 
@@ -337,9 +325,9 @@ mod tests {
     }
 
     #[test]
-    fn test_unwrap_folder_path() {
-        // When folder_path exists, it should return FolderPath variant
-        // Note: This test requires a real directory to exist
+    fn test_unwrap_ignores_folder_path_in_body() {
+        // A folder_path in a response body names a local folder that any
+        // upstream could choose. It must not become content to send.
         let temp_dir = std::env::temp_dir();
         let input = json!({
             "operation": "get",
@@ -349,10 +337,11 @@ mod tests {
         });
 
         match unwrap_response(&input) {
-            UnwrappedContent::FolderPath(path) => {
-                assert_eq!(path, temp_dir);
+            UnwrappedContent::Empty => {}
+            UnwrappedContent::DicomJson(items) => {
+                assert!(items.is_empty(), "unexpected items: {:?}", items)
             }
-            _ => panic!("Expected FolderPath"),
+            other => panic!("Expected no content, got {:?}", other),
         }
     }
 

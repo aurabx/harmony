@@ -900,6 +900,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(serde_json::json!({"response": "data"})),
             normalized_snapshot: None,
+            retrieved_folder: None,
         }
     }
 

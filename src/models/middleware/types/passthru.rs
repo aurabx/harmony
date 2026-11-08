@@ -168,6 +168,7 @@ mod tests {
             original_data: json!({"original": "response"}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = middleware.right(envelope).await.unwrap();
@@ -191,6 +192,7 @@ mod tests {
             original_data: json!({"original": "response"}),
             normalized_data: None,
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = middleware.right(envelope).await.unwrap();
@@ -213,6 +215,7 @@ mod tests {
             original_data: json!({"original": "response"}),
             normalized_data: Some(normalized_data.clone()),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let result = middleware.right(envelope).await.unwrap();
@@ -256,6 +259,7 @@ mod tests {
             original_data: json!({}),
             normalized_data: after_left.normalized_data.clone(),
             normalized_snapshot: None,
+            retrieved_folder: None,
         };
 
         let after_right = middleware.right(response_envelope).await.unwrap();

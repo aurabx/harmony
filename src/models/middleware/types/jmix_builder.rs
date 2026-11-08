@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Middleware that builds JMIX envelopes from DICOM operation responses
 ///
 /// Right-side behavior:
-/// - Detects DICOM "move"/"get" responses that include folder_path/folder_id and instances
+/// - Detects DICOM "move"/"get" responses whose envelope carries a retrieved folder
 /// - Creates a JMIX package under storage: jmix-store/<id>.jmix
 /// - Copies DICOM files from the folder into payload/
 /// - Writes a minimal manifest.json and payload/metadata.json
@@ -338,13 +338,16 @@ impl Middleware for JmixBuilderMiddleware {
             .unwrap_or_else(|| serde_json::json!({}));
 
         // Handle two shapes from DICOM service: move and get
-        // Example fields: { operation: "move"|"get", success: true, folder_id, folder_path, file_count, instances: [...] }
+        // Example fields: { operation: "move"|"get", success: true, folder_id, file_count, instances: [...] }
         let operation = nd.get("operation").and_then(|v| v.as_str()).unwrap_or("");
         let success = nd.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
-        let folder_path = nd
-            .get("folder_path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        // Only the backend sets retrieved_folder. A folder_path key in the
+        // response body is ignored: any upstream can write one, and this
+        // middleware deletes the folder once the package is built.
+        let folder_path = envelope
+            .retrieved_folder
+            .as_ref()
+            .map(|folder| folder.path().to_path_buf());
         let _folder_id = nd
             .get("folder_id")
             .and_then(|v| v.as_str())
@@ -481,16 +484,16 @@ impl Middleware for JmixBuilderMiddleware {
         }
 
         // Clean up DIMSE files now that the zip has been successfully created
-        let dimse_folder = std::path::Path::new(&folder_path);
+        let dimse_folder = folder_path.as_path();
         if dimse_folder.exists() {
             match fs::remove_dir_all(dimse_folder) {
                 Ok(_) => {
-                    tracing::info!("🧹 Cleaned up DIMSE files from: {}", folder_path);
+                    tracing::info!("🧹 Cleaned up DIMSE files from: {}", dimse_folder.display());
                 }
                 Err(e) => {
                     tracing::warn!(
                         "⚠️ Failed to cleanup DIMSE files from {}: {}",
-                        folder_path,
+                        dimse_folder.display(),
                         e
                     );
                     // Don't fail the entire operation if cleanup fails - just log warning
@@ -499,7 +502,7 @@ impl Middleware for JmixBuilderMiddleware {
         } else {
             tracing::debug!(
                 "📁 DIMSE folder {} does not exist (already cleaned up?)",
-                folder_path
+                dimse_folder.display()
             );
         }
 
@@ -613,7 +616,9 @@ fn extract_study_uid(instances: &Value) -> String {
 mod tests {
     use super::*;
     use crate::globals::set_storage;
-    use crate::models::envelope::envelope::{RequestDetails, ResponseDetails, ResponseEnvelope};
+    use crate::models::envelope::envelope::{
+        RequestDetails, ResponseDetails, ResponseEnvelope, RetrievedFolder,
+    };
     use crate::storage::{FilesystemStorage, StorageBackend};
     use serial_test::serial;
     use std::fs;
@@ -644,7 +649,6 @@ mod tests {
             "operation": "get",
             "success": true,
             "folder_id": "abc",
-            "folder_path": src_dir.to_string_lossy(),
             "file_count": 2,
             "instances": [{"StudyInstanceUID": "1.2.3"}]
         });
@@ -670,6 +674,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(nd),
             normalized_snapshot: None,
+            retrieved_folder: Some(RetrievedFolder::new(src_dir.clone())),
         };
 
         let mw = JmixBuilderMiddleware::new();
@@ -691,6 +696,59 @@ mod tests {
 
         assert!(!jmix_id.is_empty(), "jmix_id should not be empty");
         assert!(zip_ready, "zip_ready should be true");
+    }
+
+    #[test]
+    #[serial]
+    fn test_ignores_folder_path_in_response_body() {
+        crate::globals::reset_storage();
+        let storage = create_test_storage();
+        set_storage(storage.clone());
+
+        // A folder an upstream names in its body. The middleware must neither
+        // package it nor delete it.
+        let victim = storage
+            .ensure_dir_str("not-a-retrieve/victim")
+            .expect("ensure");
+        let kept = victim.join("keep.txt");
+        fs::write(&kept, b"must survive").unwrap();
+
+        let nd = serde_json::json!({
+            "operation": "get",
+            "success": true,
+            "folder_path": victim.to_string_lossy(),
+            "instances": [{"StudyInstanceUID": "1.2.3"}]
+        });
+        let env = ResponseEnvelope {
+            request_details: RequestDetails {
+                method: "GET".into(),
+                uri: "".into(),
+                headers: Default::default(),
+                cookies: Default::default(),
+                query_params: Default::default(),
+                cache_status: None,
+                metadata: Default::default(),
+                content_metadata: None,
+            },
+            response_details: ResponseDetails {
+                status: 200,
+                headers: HashMap::new(),
+                metadata: HashMap::new(),
+            },
+            command: None,
+            original_data: serde_json::json!({}),
+            normalized_data: Some(nd.clone()),
+            normalized_snapshot: None,
+            retrieved_folder: None,
+        };
+
+        let mw = JmixBuilderMiddleware::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let out = rt.block_on(async move { mw.right(env).await.expect("mw") });
+
+        assert!(kept.exists(), "the named folder must not be deleted");
+        assert!(out.response_details.metadata.get("jmix_id").is_none());
+        assert_eq!(out.normalized_data, Some(nd));
     }
 
     #[test]
@@ -723,7 +781,6 @@ mod tests {
             "operation": "get",
             "success": true,
             "folder_id": "test_zip_contents",
-            "folder_path": src_dir.to_string_lossy(),
             "file_count": 2,
             "instances": [{"StudyInstanceUID": "1.2.3.test.zip"}]
         });
@@ -749,6 +806,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(nd),
             normalized_snapshot: None,
+            retrieved_folder: Some(RetrievedFolder::new(src_dir.clone())),
         };
 
         let mw = JmixBuilderMiddleware::new();
