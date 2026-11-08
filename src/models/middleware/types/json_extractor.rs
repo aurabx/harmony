@@ -86,7 +86,7 @@ mod tests {
             original_data: original_data.clone(),
             normalized_data: None,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -110,7 +110,7 @@ mod tests {
             original_data: original_data.clone(),
             normalized_data: Some(normalized_data.clone()),
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -134,7 +134,7 @@ mod tests {
             original_data: original_data.clone(),
             normalized_data: None,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -157,7 +157,7 @@ mod tests {
             original_data: original_data.clone(),
             normalized_data: None,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -180,7 +180,7 @@ mod tests {
             original_data: original_data.clone(),
             normalized_data: None,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -209,7 +209,7 @@ mod tests {
             original_data: original_data.clone(),
             normalized_data: None,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -232,7 +232,7 @@ mod tests {
             original_data: json!({"response": "data"}),
             normalized_data: Some(normalized_data.clone()),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.right(envelope).await.unwrap();
@@ -258,7 +258,7 @@ mod tests {
             original_data: original_data.clone(),
             normalized_data: None,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result1 = middleware1.left(envelope.clone()).await.unwrap();

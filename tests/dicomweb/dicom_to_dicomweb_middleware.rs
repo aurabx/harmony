@@ -46,14 +46,17 @@ async fn test_left_c_find_to_qido() {
     assert_eq!(qp.get("00100020").unwrap()[0], "12345");
 }
 
+/// A `file` path in the body is never read. Only the DIMSE adapter's
+/// in-process copy, which code outside this crate cannot create, supplies a
+/// C-STORE instance. The crate's unit tests cover the STOW-RS body built from
+/// such a copy.
 #[tokio::test]
-async fn test_left_c_store_to_stow() {
+async fn test_left_c_store_never_reads_a_file_named_in_the_body() {
     let middleware = DicomToDicomwebMiddleware::new();
 
-    // Create a dummy DICOM file
     let mut tmp_file = NamedTempFile::new().expect("create temp file");
     tmp_file
-        .write_all(b"FAKE_DICOM_DATA")
+        .write_all(b"HOST_SECRET_MARKER")
         .expect("write temp file");
     let path = tmp_file.path().to_string_lossy().to_string();
 
@@ -66,38 +69,15 @@ async fn test_left_c_store_to_stow() {
         .uri("dimse://scp/store")
         .command(Some(Command::new(Operation::Store)))
         .original_data(Value::Null)
-        .normalized_data(Some(normalized_data))
+        .normalized_data(Some(normalized_data.clone()))
         .build()
         .expect("Failed to build envelope");
 
-    // Execute LEFT side
     let result = middleware.left(envelope).await.expect("Middleware failed");
 
-    // Verify STOW-RS transformation
-    assert_eq!(result.request_details.method, "POST");
-    assert_eq!(result.request_details.uri, "/studies");
-
-    let headers = result.request_details.headers;
-    let content_type = headers.get("content-type").expect("Missing content-type");
-    assert!(content_type.contains("multipart/related"));
-    assert!(content_type.contains("application/dicom"));
-
-    // Verify body_b64 is set in normalized_data
-    let nd = result.normalized_data.expect("Missing normalized_data");
-    let b64 = nd
-        .get("body_b64")
-        .expect("Missing body_b64")
-        .as_str()
-        .expect("body_b64 not string");
-
-    use base64::Engine;
-    let body_bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .expect("Failed to decode body_b64");
-    let body_str = String::from_utf8_lossy(&body_bytes);
-
-    assert!(body_str.contains("FAKE_DICOM_DATA"));
-    assert!(body_str.contains("--boundary_"));
+    assert_eq!(result.request_details.uri, "dimse://scp/store");
+    assert_eq!(result.normalized_data, Some(normalized_data));
+    assert_eq!(result.original_data, Value::Null);
 }
 
 #[tokio::test]

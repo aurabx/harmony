@@ -237,7 +237,7 @@ impl ServiceHandler<Value> for DicomScuBackend {
         );
 
         response_envelope.normalized_data = envelope.normalized_data;
-        response_envelope.retrieved_folder = outcome.retrieved_folder;
+        response_envelope.in_process.retrieved_folder = outcome.retrieved_folder;
 
         Ok(response_envelope)
     }

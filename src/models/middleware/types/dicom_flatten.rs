@@ -411,7 +411,7 @@ mod tests {
             original_data: body.clone(),
             normalized_data: Some(body),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let (log, _guard) = crate::logging::test_capture::capture_debug();
@@ -433,7 +433,7 @@ mod tests {
         use crate::models::envelope::envelope::RequestEnvelopeBuilder;
 
         let body = json!({
-            "file": "/tmp/x.dcm",
+            "command": { "message_id": 1 },
             "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } }
         });
         let envelope = RequestEnvelopeBuilder::new()
@@ -449,7 +449,7 @@ mod tests {
             .await
             .unwrap();
 
-        let expected = json!({ "file": "/tmp/x.dcm", "dataset": { "00100020": "PID1" } });
+        let expected = json!({ "command": { "message_id": 1 }, "dataset": { "00100020": "PID1" } });
         assert_eq!(result.original_data, expected);
         assert_eq!(result.normalized_data, Some(expected));
     }

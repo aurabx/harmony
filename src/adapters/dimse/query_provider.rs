@@ -360,8 +360,8 @@ impl PipelineQueryProvider {
     /// Converts DIMSE operation to protocol context, builds envelope via service,
     /// executes pipeline, and returns response envelope.
     /// `local_instance` is the adapter's copy of a received C-STORE
-    /// instance. It is set only for a backend that reads it (see
-    /// `store_attaches_local_instance`).
+    /// instance. Middleware and backends read the instance from it, never
+    /// from a path in the body.
     ///
     /// Returns `None` when the request matched nothing (see `is_no_match`).
     async fn run(
@@ -400,7 +400,7 @@ impl PipelineQueryProvider {
             .build_protocol_envelope(ctx.clone(), options)
             .await
             .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
-        request_envelope.local_instance = local_instance;
+        request_envelope.in_process.local_instance = local_instance;
 
         // Get pipeline configuration
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
@@ -549,6 +549,7 @@ impl PipelineQueryProvider {
         command: Command,
         body: serde_json::Value,
         mut meta: HashMap<String, String>,
+        local_instance: Option<LocalInstanceFile>,
     ) -> DimseResult<ResponseEnvelope<Vec<u8>>> {
         use futures_util::StreamExt;
 
@@ -573,10 +574,11 @@ impl PipelineQueryProvider {
             command: Some(command),
         };
 
-        let request_envelope = service
+        let mut request_envelope = service
             .build_protocol_envelope(ctx.clone(), options)
             .await
             .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
+        request_envelope.in_process.local_instance = local_instance;
 
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
             DimseError::operation_failed(format!("Pipeline '{}' not found", self.pipeline))
@@ -661,36 +663,11 @@ impl PipelineQueryProvider {
             })
     }
 
-    /// True when the pipeline's backend copies the adapter's file itself: a
-    /// `storage` backend with `content = "dicom_part10"`. It gets the file as
-    /// `RequestEnvelope::local_instance` and streams it, so a large instance
-    /// is never held in memory.
-    fn store_attaches_local_instance(
-        pipeline: &crate::models::pipelines::config::Pipeline,
-        config: &crate::config::config::Config,
-    ) -> bool {
-        let Some(backend) = pipeline
-            .backends
-            .first()
-            .and_then(|name| config.backends.get(name))
-        else {
-            return false;
-        };
-        backend.service.eq_ignore_ascii_case("storage")
-            && backend
-                .options
-                .as_ref()
-                .and_then(|options| options.get("content"))
-                .and_then(|content| content.as_str())
-                == Some(crate::models::services::types::storage::CONTENT_DICOM_PART10)
-    }
-
     /// Build the pipeline body for one received C-STORE instance.
     ///
-    /// The `file` key holds the path of the Part 10 copy on this host.
-    /// Middleware that runs in this process (`dicom_to_dicomweb`,
-    /// `dimse_to_jmix`) reads it. `inline_instance` adds the instance itself
-    /// as `part10_b64` plus its `transfer_syntax_uid`.
+    /// The body holds no host path. Code in this process reads the Part 10
+    /// copy from `RequestInProcess::local_instance`. `inline_instance` adds
+    /// the instance itself as `part10_b64` plus its `transfer_syntax_uid`.
     ///
     /// The key is not `body_b64`. The executor sends any rewritten body that
     /// has a `body_b64` key as raw bytes, which would replace the JSON that a
@@ -698,7 +675,6 @@ impl PipelineQueryProvider {
     fn build_store_body(
         sop_class_uid: Option<&str>,
         dicom_json: Option<serde_json::Value>,
-        temp_file: &std::path::Path,
         inline_instance: Option<InlineInstance>,
     ) -> serde_json::Value {
         let mut body = serde_json::json!({
@@ -708,8 +684,7 @@ impl PipelineQueryProvider {
                 "priority": "MEDIUM",
                 "direction": "REQUEST"
             },
-            "dataset": dicom_json,
-            "file": temp_file.to_string_lossy()
+            "dataset": dicom_json
         });
         if let Some(instance) = inline_instance {
             body["part10_b64"] = serde_json::Value::String(instance.part10_b64);
@@ -857,7 +832,7 @@ impl PipelineQueryProvider {
 
         // The backend's own record of a C-GET or C-MOVE folder. A body can
         // never name a folder: any upstream can write a body.
-        let retrieved_folder = response.retrieved_folder.clone();
+        let retrieved_folder = response.in_process.retrieved_folder.clone();
 
         // Try to parse response body as JSON
         let json_data = if let Some(normalized) = response.normalized_data {
@@ -1327,18 +1302,16 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
         let body = Self::build_store_body(
             ds_meta.sop_class_uid.as_deref(),
             dicom_json,
-            temp_file,
             inline_instance,
         );
 
         let command = Command::new(Operation::Store).with_source("dimse_adapter");
+        let local_instance = Some(LocalInstanceFile::new(temp_file.to_path_buf()));
         let response = if streaming {
             tracing::info!("Using streaming pipeline for C-STORE");
-            self.run_streaming_response(&config, command, body, meta)
+            self.run_streaming_response(&config, command, body, meta, local_instance)
                 .await?
         } else {
-            let local_instance = Self::store_attaches_local_instance(pipeline_cfg, &config)
-                .then(|| LocalInstanceFile::new(temp_file.to_path_buf()));
             self.run(&config, command, body, meta, local_instance)
                 .await?
                 .ok_or_else(|| PipelineFailure::NoMatches.into_error())?
@@ -2084,7 +2057,7 @@ module = ""
     }
 
     #[test]
-    fn test_part10_storage_backend_gets_the_local_file_not_an_inline_copy() {
+    fn test_storage_backend_never_gets_an_inline_copy() {
         let needs = |content: Option<&str>| {
             let mut config = inline_config("storage", MiddlewareRef::None);
             let mut options = HashMap::new();
@@ -2098,36 +2071,26 @@ module = ""
                 .expect("backend present")
                 .options = Some(options);
             let pipeline = config.pipelines.get("store").expect("pipeline present");
-            (
-                PipelineQueryProvider::store_attaches_local_instance(pipeline, &config),
-                PipelineQueryProvider::store_needs_inline_instance(pipeline, &config),
-            )
+            PipelineQueryProvider::store_needs_inline_instance(pipeline, &config)
         };
 
-        assert_eq!(
-            needs(Some("dicom_part10")),
-            (true, false),
-            "the backend streams the file"
+        assert!(
+            !needs(Some("dicom_part10")),
+            "the backend streams the local file"
         );
-        assert_eq!(
-            needs(None),
-            (false, false),
-            "the backend writes the request body"
-        );
+        assert!(!needs(None), "the backend writes the request body");
     }
 
     #[test]
     fn test_store_body_carries_the_instance_only_when_inline() {
-        let temp_file = std::path::Path::new("/var/harmony/dimse/instance.dcm");
         let dataset = serde_json::json!({ "00100020": { "vr": "LO", "Value": ["PID1"] } });
 
         let local = PipelineQueryProvider::build_store_body(
             Some("1.2.840.10008.5.1.4.1.1.2"),
             Some(dataset.clone()),
-            temp_file,
             None,
         );
-        assert_eq!(local["file"], "/var/harmony/dimse/instance.dcm");
+        assert!(local.get("file").is_none(), "the body holds no host path");
         assert_eq!(local["dataset"], dataset);
         assert_eq!(
             local["command"]["sop_class_uid"],
@@ -2140,7 +2103,6 @@ module = ""
         let inline = PipelineQueryProvider::build_store_body(
             Some("1.2.840.10008.5.1.4.1.1.2"),
             Some(dataset),
-            temp_file,
             Some(InlineInstance {
                 part10_b64: "UGFydDEw".to_string(),
                 transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
@@ -2150,7 +2112,7 @@ module = ""
         // `body_b64` would make the executor replace any rewritten JSON body.
         assert!(inline.get("body_b64").is_none());
         assert_eq!(inline["transfer_syntax_uid"], "1.2.840.10008.1.2.1");
-        assert_eq!(inline["file"], "/var/harmony/dimse/instance.dcm");
+        assert!(inline.get("file").is_none(), "the body holds no host path");
     }
 
     // ── Streaming bridge hand-off ────────────────────────────────────────────
@@ -2363,9 +2325,9 @@ module = ""
             None,
             None,
         );
-        envelope.retrieved_folder = Some(crate::models::envelope::envelope::RetrievedFolder::new(
-            folder.0.clone(),
-        ));
+        envelope.in_process.retrieved_folder = Some(
+            crate::models::envelope::envelope::RetrievedFolder::new(folder.0.clone()),
+        );
         // The executor's JSON round trip must keep the folder.
         let envelope = envelope
             .to_json()

@@ -860,7 +860,7 @@ mod tests {
             original_data: vec![],
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let response = endpoint
@@ -913,7 +913,7 @@ mod tests {
             original_data: vec![],
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let response = endpoint
@@ -975,7 +975,7 @@ mod tests {
             original_data: vec![],
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let response = endpoint
@@ -1040,7 +1040,7 @@ mod tests {
             original_data: vec![],
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let response = endpoint
@@ -1112,7 +1112,7 @@ mod tests {
             original_data: vec![],
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let response = endpoint
@@ -1177,7 +1177,7 @@ mod tests {
             original_data: vec![],
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let response = endpoint
@@ -1288,7 +1288,7 @@ mod tests {
             original_data: vec![],
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         }
     }
 

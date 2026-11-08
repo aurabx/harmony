@@ -345,6 +345,7 @@ impl Middleware for JmixBuilderMiddleware {
         // response body is ignored: any upstream can write one, and this
         // middleware deletes the folder once the package is built.
         let folder_path = envelope
+            .in_process
             .retrieved_folder
             .as_ref()
             .map(|folder| folder.path().to_path_buf());
@@ -617,7 +618,7 @@ mod tests {
     use super::*;
     use crate::globals::set_storage;
     use crate::models::envelope::envelope::{
-        RequestDetails, ResponseDetails, ResponseEnvelope, RetrievedFolder,
+        RequestDetails, ResponseDetails, ResponseEnvelope, ResponseInProcess, RetrievedFolder,
     };
     use crate::storage::{FilesystemStorage, StorageBackend};
     use serial_test::serial;
@@ -674,7 +675,9 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(nd),
             normalized_snapshot: None,
-            retrieved_folder: Some(RetrievedFolder::new(src_dir.clone())),
+            in_process: ResponseInProcess {
+                retrieved_folder: Some(RetrievedFolder::new(src_dir.clone())),
+            },
         };
 
         let mw = JmixBuilderMiddleware::new();
@@ -739,7 +742,7 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(nd.clone()),
             normalized_snapshot: None,
-            retrieved_folder: None,
+            in_process: Default::default(),
         };
 
         let mw = JmixBuilderMiddleware::new();
@@ -806,7 +809,9 @@ mod tests {
             original_data: serde_json::json!({}),
             normalized_data: Some(nd),
             normalized_snapshot: None,
-            retrieved_folder: Some(RetrievedFolder::new(src_dir.clone())),
+            in_process: ResponseInProcess {
+                retrieved_folder: Some(RetrievedFolder::new(src_dir.clone())),
+            },
         };
 
         let mw = JmixBuilderMiddleware::new();

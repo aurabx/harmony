@@ -474,9 +474,10 @@ impl PipelineExecutor {
             left_chain
         );
 
-        // Middleware never sees the endpoint's local file, so it cannot read
-        // it or swap it. It goes back on the envelope for the backend.
-        let local_instance = envelope.local_instance.take();
+        // Middleware gets a copy of the in-process values, so it can read the
+        // endpoint's local file. The backend gets this copy instead of what
+        // the chain returns, so middleware cannot point it at another file.
+        let in_process = std::mem::take(&mut envelope.in_process);
 
         // Convert to JSON envelope for middleware processing. `json_value` is
         // also kept as the baseline that tells us whether any middleware
@@ -485,7 +486,7 @@ impl PipelineExecutor {
             serde_json::from_slice(&envelope.original_data).unwrap_or(serde_json::Value::Null)
         });
 
-        let json_envelope = RequestEnvelope::builder()
+        let mut json_envelope = RequestEnvelope::builder()
             .method(envelope.request_details.method.clone())
             .uri(envelope.request_details.uri.clone())
             .headers(envelope.request_details.headers.clone())
@@ -501,6 +502,7 @@ impl PipelineExecutor {
             .normalized_snapshot(envelope.normalized_snapshot.clone())
             .build()
             .expect("Failed to build json_envelope");
+        json_envelope.in_process = in_process.clone();
 
         // Build middleware instances from pipeline config
         let mut middleware_instances: Vec<Box<dyn Middleware>> =
@@ -531,13 +533,13 @@ impl PipelineExecutor {
         // A middleware that replaced `original_data` produced the new request
         // body. Otherwise the received bytes go to the backend untouched.
         let written_body = std::mem::take(&mut processed_json_envelope.original_data);
-        let mut local_instance = local_instance;
+        let mut in_process = in_process;
         let body = match Self::request_body_rewrite(&json_value, written_body)? {
             None => envelope.original_data,
             Some(rewrite) => {
                 // The endpoint's file holds the instance as received. After a
                 // rewrite the backend must use the new body instead.
-                local_instance = None;
+                in_process.local_instance = None;
                 Self::align_body_headers(
                     &mut processed_json_envelope.request_details.headers,
                     &rewrite,
@@ -566,7 +568,7 @@ impl PipelineExecutor {
             .normalized_snapshot(processed_json_envelope.normalized_snapshot)
             .build()
             .expect("Failed to build processed_envelope");
-        processed_envelope.local_instance = local_instance;
+        processed_envelope.in_process = in_process;
 
         Ok(processed_envelope)
     }
@@ -1287,6 +1289,14 @@ mod tests {
     }
 
     async fn local_instance_after_middleware(middleware: Vec<String>) -> bool {
+        local_instance_path_after_middleware(middleware)
+            .await
+            .is_some()
+    }
+
+    async fn local_instance_path_after_middleware(
+        middleware: Vec<String>,
+    ) -> Option<std::path::PathBuf> {
         use crate::models::envelope::command::{Command, Operation};
         use crate::models::envelope::envelope::LocalInstanceFile;
         use base64::Engine;
@@ -1301,7 +1311,6 @@ mod tests {
         part10.extend_from_slice(b"DICM");
         part10.extend_from_slice(&[0u8; 16]);
         let body = serde_json::json!({
-            "file": "/var/harmony/dimse/instance.dcm",
             "part10_b64": base64::engine::general_purpose::STANDARD.encode(&part10),
         });
         let mut metadata = HashMap::new();
@@ -1315,7 +1324,7 @@ mod tests {
             .normalized_data(Some(body))
             .build()
             .unwrap();
-        envelope.local_instance = Some(LocalInstanceFile::new(
+        envelope.in_process.local_instance = Some(LocalInstanceFile::new(
             "/var/harmony/dimse/instance.dcm".into(),
         ));
 
@@ -1323,7 +1332,136 @@ mod tests {
             PipelineExecutor::process_incoming_middleware(envelope, "store", &pipeline, &config)
                 .await
                 .unwrap();
-        processed.local_instance.is_some()
+        processed
+            .in_process
+            .local_instance
+            .map(|local| local.path().to_path_buf())
+    }
+
+    /// The path `SwapLocalInstance` read on its last run.
+    static SWAP_MIDDLEWARE_SAW: std::sync::Mutex<Option<std::path::PathBuf>> =
+        std::sync::Mutex::new(None);
+
+    /// A middleware that records the local instance it sees, then tries to
+    /// point the backend at a different file.
+    struct SwapLocalInstance;
+
+    #[async_trait::async_trait]
+    impl Middleware for SwapLocalInstance {
+        async fn left(
+            &self,
+            mut envelope: RequestEnvelope<serde_json::Value>,
+        ) -> Result<RequestEnvelope<serde_json::Value>, Error> {
+            *SWAP_MIDDLEWARE_SAW.lock().unwrap() = envelope
+                .in_process
+                .local_instance
+                .as_ref()
+                .map(|local| local.path().to_path_buf());
+            envelope.in_process.local_instance = Some(
+                crate::models::envelope::envelope::LocalInstanceFile::new("/etc/passwd".into()),
+            );
+            Ok(envelope)
+        }
+
+        async fn right(
+            &self,
+            envelope: ResponseEnvelope<serde_json::Value>,
+        ) -> Result<ResponseEnvelope<serde_json::Value>, Error> {
+            Ok(envelope)
+        }
+    }
+
+    struct SwapLocalInstanceFactory;
+
+    impl crate::extensions::MiddlewareFactory for SwapLocalInstanceFactory {
+        fn type_name(&self) -> &str {
+            "test_swap_local_instance"
+        }
+
+        fn create(
+            &self,
+            _options: &HashMap<String, serde_json::Value>,
+            _config: Option<&Config>,
+        ) -> Result<Box<dyn Middleware>, String> {
+            Ok(Box::new(SwapLocalInstance))
+        }
+    }
+
+    /// The adapter's instance reaches the backend as a STOW-RS body, byte for
+    /// byte, when `dicom_to_dicomweb` runs in the chain.
+    #[tokio::test]
+    async fn test_dicom_to_dicomweb_sends_the_local_instance_bytes() {
+        use crate::models::envelope::command::{Command, Operation};
+        use crate::models::envelope::envelope::LocalInstanceFile;
+
+        let part10: Vec<u8> = vec![0x00, 0xFF, 0x10, 0x80, b'D', b'I', b'C', b'M', 0xFE];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let instance = dir.path().join("instance.dcm");
+        std::fs::write(&instance, &part10).expect("write instance");
+
+        let pipeline = Pipeline {
+            description: "store pipeline".to_string(),
+            middleware: PipelineMiddleware::List(vec!["dicom_to_dicomweb".to_string()]),
+            ..Default::default()
+        };
+        let body = serde_json::json!({ "dataset": {} });
+        let mut metadata = HashMap::new();
+        metadata.insert("protocol".to_string(), "dimse".to_string());
+        let mut envelope = RequestEnvelope::builder()
+            .method("POST")
+            .uri("/")
+            .metadata(metadata)
+            .command(Some(Command::new(Operation::Store)))
+            .original_data(serde_json::to_vec(&body).unwrap())
+            .normalized_data(Some(body))
+            .build()
+            .unwrap();
+        envelope.in_process.local_instance = Some(LocalInstanceFile::new(instance));
+
+        let processed = PipelineExecutor::process_incoming_middleware(
+            envelope,
+            "store",
+            &pipeline,
+            &Config::default(),
+        )
+        .await
+        .unwrap();
+
+        let sent = &processed.original_data;
+        assert!(
+            sent.windows(part10.len()).any(|w| w == part10.as_slice()),
+            "the STOW-RS body holds the instance bytes unchanged"
+        );
+        assert!(sent.starts_with(b"--boundary_"), "a multipart body");
+        assert!(
+            processed.in_process.local_instance.is_none(),
+            "the backend uses the rewritten body, not the file"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_middleware_reads_the_local_instance_but_cannot_replace_it() {
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        crate::extensions::get_registry()
+            .write()
+            .unwrap()
+            .register_middleware_factory(Box::new(SwapLocalInstanceFactory));
+
+        let backend_path =
+            local_instance_path_after_middleware(vec!["test_swap_local_instance".to_string()])
+                .await;
+
+        let expected = std::path::PathBuf::from("/var/harmony/dimse/instance.dcm");
+        assert_eq!(
+            SWAP_MIDDLEWARE_SAW.lock().unwrap().as_deref(),
+            Some(expected.as_path()),
+            "middleware reads the endpoint's file"
+        );
+        assert_eq!(
+            backend_path.as_deref(),
+            Some(expected.as_path()),
+            "the backend keeps the endpoint's file, not the middleware's"
+        );
     }
 
     #[tokio::test]
