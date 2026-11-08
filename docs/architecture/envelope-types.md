@@ -2,10 +2,11 @@
 title: Envelope Types
 description: Field reference for RequestEnvelope, ResponseEnvelope, and ProtocolCtx.
 status: active
-updated: 2026-11-08
+updated: 2026-11-09
 type: Architecture
 related:
   - architecture/envelope.md
+  - adr/0001-in-process-values.md
 ---
 
 # Envelope Types
@@ -150,7 +151,7 @@ Some values must never come from a request or a response body. A host path is th
 - Serde skips the bundle, so no JSON body can fill it.
 - Each value in it has a constructor that only code in this crate can call.
 - Code that needs such a value reads it from the bundle, never from `normalized_data` or `original_data`.
-- A new value of this kind goes into the bundle, not onto the envelope.
+- A new value of this kind goes into the bundle, not onto the envelope. [ADR 0001](../adr/0001-in-process-values.md) records why.
 
 | Bundle | Field | Type | Set by | Read by |
 |--------|-------|------|--------|---------|

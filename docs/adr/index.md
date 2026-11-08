@@ -4,5 +4,4 @@ The immutable log of architectural decisions. Copy [template.md](template.md) to
 
 | ID | Title | Status | Date |
 |----|-------|--------|------|
-
-No decisions are recorded yet.
+| [0001](0001-in-process-values.md) | Values only this process sets live in an in-process bundle | Accepted | 2026-11-09 |
