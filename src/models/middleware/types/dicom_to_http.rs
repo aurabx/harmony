@@ -240,11 +240,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_store_sends_the_instance_and_drops_the_local_path() {
+    async fn streaming_store_sends_only_the_inline_instance() {
         let env = store_envelope(serde_json::json!({
             "command": { "sop_class_uid": "1.2.840.10008.5.1.4.1.1.2" },
             "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } },
-            "file": "/var/harmony/dimse/instance.dcm",
             "part10_b64": "UGFydDEw",
             "transfer_syntax_uid": "1.2.840.10008.1.2.1",
         }));
@@ -277,7 +276,6 @@ mod tests {
         let body = serde_json::json!({
             "command": { "sop_class_uid": "1.2.840.10008.5.1.4.1.1.2" },
             "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } },
-            "file": "/var/harmony/dimse/instance.dcm",
         });
 
         let out = DicomToHttpMiddleware::new()

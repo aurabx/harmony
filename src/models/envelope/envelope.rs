@@ -49,6 +49,11 @@ pub struct LocalInstanceFile {
 }
 
 impl LocalInstanceFile {
+    /// Only the DIMSE adapter calls this, for a file it has just written.
+    /// Never build one from a path that came from a request, a response or a
+    /// config value supplied at runtime. Middleware receives one and may
+    /// read it. The executor gives the backend its own copy, but a
+    /// middleware that set one would still mislead the middleware after it.
     pub(crate) fn new(path: PathBuf) -> Self {
         Self { path }
     }

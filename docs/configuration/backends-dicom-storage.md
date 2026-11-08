@@ -223,7 +223,7 @@ write_pattern = "{StudyInstanceUID}/{SeriesInstanceUID}/{SOPInstanceUID}.dcm"
 
 - The backend runs after the pipeline's middleware. The backend does not write a C-STORE that `policies` denies.
 - The endpoint also keeps a working copy of each instance under `[storage]/dimse` while the pipeline runs.
-- The backend must be the pipeline's first backend.
+- Harmony runs only a pipeline's first backend, so this backend must be first.
 - The endpoint hands the backend its working copy of the instance inside the process. Middleware can read it but cannot change it, and a request cannot name it. The backend never reads a `file` path in the body.
 - The backend uploads the instance in 10 MiB parts, at most two in flight. One store holds about 30 MiB, whatever the instance size, so large instances such as tomosynthesis fit. It uploads to a temporary name next to the final path (`<name>.partial-<uuid>`), copies it to the final path, then deletes the temporary name.
 - If the request is cancelled mid-store, a `.partial-` object or an incomplete S3 multipart upload can be left behind. On S3, add a lifecycle rule that removes incomplete multipart uploads and old `.partial-` objects.

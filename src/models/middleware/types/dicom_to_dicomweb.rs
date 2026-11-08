@@ -190,13 +190,15 @@ impl DicomToDicomwebMiddleware {
         Ok(())
     }
 
-    /// Transform C-STORE request from DIMSE to STOW-RS POST
     /// Turn a DIMSE C-STORE into a STOW-RS POST.
     ///
     /// The instance comes from `RequestInProcess::local_instance`, which only
     /// the DIMSE adapter sets. A `file` path in the body is never read. A
     /// Store with no local instance did not come from the DIMSE adapter, so
     /// it passes through unchanged.
+    ///
+    /// The instance is sent as the adapter received it. A middleware earlier
+    /// in the chain that changes `dataset` does not change what is sent.
     fn transform_cstore_request(&self, envelope: &mut RequestEnvelope<Value>) -> Result<(), Error> {
         let nd = envelope.normalized_data.clone().unwrap_or(Value::Null);
 
@@ -235,6 +237,8 @@ impl DicomToDicomwebMiddleware {
                 });
             }
             envelope.normalized_data = Some(new_nd);
+        } else {
+            debug!("dicom_to_dicomweb: Store has no DIMSE adapter instance; passing through");
         }
 
         Ok(())

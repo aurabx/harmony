@@ -159,6 +159,8 @@ Some values must never come from a request or a response body. A host path is th
 
 The executor gives the request middleware chain a copy of `RequestInProcess`, so middleware can read the local instance. The backend gets the executor's own copy, so middleware cannot point it at another file. If middleware rewrites the request body, the backend gets no local instance and uses the new body.
 
+`dicom_to_dicomweb` and `dimse_to_jmix` send or stage the instance as the DIMSE adapter received it. A middleware earlier in the chain that changes `dataset`, such as a `transform` that removes patient tags, does not change what they send. They do not de-identify the instance.
+
 ### ResponseDetails
 
 ```rust

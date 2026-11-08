@@ -1311,7 +1311,6 @@ mod tests {
         part10.extend_from_slice(b"DICM");
         part10.extend_from_slice(&[0u8; 16]);
         let body = serde_json::json!({
-            "file": "/var/harmony/dimse/instance.dcm",
             "part10_b64": base64::engine::general_purpose::STANDARD.encode(&part10),
         });
         let mut metadata = HashMap::new();
@@ -1386,6 +1385,58 @@ mod tests {
         ) -> Result<Box<dyn Middleware>, String> {
             Ok(Box::new(SwapLocalInstance))
         }
+    }
+
+    /// The adapter's instance reaches the backend as a STOW-RS body, byte for
+    /// byte, when `dicom_to_dicomweb` runs in the chain.
+    #[tokio::test]
+    async fn test_dicom_to_dicomweb_sends_the_local_instance_bytes() {
+        use crate::models::envelope::command::{Command, Operation};
+        use crate::models::envelope::envelope::LocalInstanceFile;
+
+        let part10: Vec<u8> = vec![0x00, 0xFF, 0x10, 0x80, b'D', b'I', b'C', b'M', 0xFE];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let instance = dir.path().join("instance.dcm");
+        std::fs::write(&instance, &part10).expect("write instance");
+
+        let pipeline = Pipeline {
+            description: "store pipeline".to_string(),
+            middleware: PipelineMiddleware::List(vec!["dicom_to_dicomweb".to_string()]),
+            ..Default::default()
+        };
+        let body = serde_json::json!({ "dataset": {} });
+        let mut metadata = HashMap::new();
+        metadata.insert("protocol".to_string(), "dimse".to_string());
+        let mut envelope = RequestEnvelope::builder()
+            .method("POST")
+            .uri("/")
+            .metadata(metadata)
+            .command(Some(Command::new(Operation::Store)))
+            .original_data(serde_json::to_vec(&body).unwrap())
+            .normalized_data(Some(body))
+            .build()
+            .unwrap();
+        envelope.in_process.local_instance = Some(LocalInstanceFile::new(instance));
+
+        let processed = PipelineExecutor::process_incoming_middleware(
+            envelope,
+            "store",
+            &pipeline,
+            &Config::default(),
+        )
+        .await
+        .unwrap();
+
+        let sent = &processed.original_data;
+        assert!(
+            sent.windows(part10.len()).any(|w| w == part10.as_slice()),
+            "the STOW-RS body holds the instance bytes unchanged"
+        );
+        assert!(sent.starts_with(b"--boundary_"), "a multipart body");
+        assert!(
+            processed.in_process.local_instance.is_none(),
+            "the backend uses the rewritten body, not the file"
+        );
     }
 
     #[tokio::test]

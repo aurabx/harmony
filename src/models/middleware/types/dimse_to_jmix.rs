@@ -209,7 +209,7 @@ impl Middleware for DimseToJmixMiddleware {
         })?;
 
         let staging_root = staging_root(&self.cfg.staging_subdir)?;
-        let study_dir = staging_root.join(sanitise_uid(&study_uid));
+        let study_dir = staging_root.join(study_dir_name(&study_uid)?);
         std::fs::create_dir_all(&study_dir).map_err(|e| {
             Error::from(format!(
                 "dimse_to_jmix: create staging dir {}: {}",
@@ -308,12 +308,22 @@ impl Middleware for DimseToJmixMiddleware {
 ///
 /// The DIMSE adapter owns `src` and deletes it when the C-STORE ends. A hard
 /// link costs nothing on the same filesystem and survives that delete. A
-/// copy covers the case where the staging folder is on another filesystem.
+/// copy covers only the case where the staging folder is on another
+/// filesystem. Neither path follows or replaces anything already at `dst`.
 fn stage_instance(src: &Path, dst: &Path) -> Result<(), Error> {
-    if std::fs::hard_link(src, dst).is_ok() {
-        return Ok(());
+    let link_error = match std::fs::hard_link(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if link_error.kind() != std::io::ErrorKind::CrossesDevices {
+        return Err(Error::from(format!(
+            "dimse_to_jmix: link {} to {}: {}",
+            src.display(),
+            dst.display(),
+            link_error
+        )));
     }
-    std::fs::copy(src, dst).map(|_| ()).map_err(|e| {
+    copy_to_new_file(src, dst).map_err(|e| {
         Error::from(format!(
             "dimse_to_jmix: copy {} to {}: {}",
             src.display(),
@@ -321,6 +331,18 @@ fn stage_instance(src: &Path, dst: &Path) -> Result<(), Error> {
             e
         ))
     })
+}
+
+/// Copy `src` into a file created at `dst`. Fails if anything, including a
+/// symlink, is already at `dst`.
+fn copy_to_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    Ok(())
 }
 
 fn is_cstore_envelope(envelope: &RequestEnvelope<Value>) -> bool {
@@ -385,6 +407,22 @@ fn jmix_store_root() -> Result<PathBuf, Error> {
         ))
     })?;
     Ok(root)
+}
+
+/// The staging folder name for `study_uid`, which comes from the peer's
+/// dataset.
+///
+/// `sanitise_uid` removes path separators, but `.` and `..` would still name
+/// the staging root or its parent. The flush packages that folder and then
+/// deletes it, so such a UID is rejected.
+fn study_dir_name(study_uid: &str) -> Result<String, Error> {
+    let name = sanitise_uid(study_uid);
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(Error::from(
+            "dimse_to_jmix: StudyInstanceUID is not a usable folder name",
+        ));
+    }
+    Ok(name)
 }
 
 /// Turn a StudyInstanceUID into a filesystem-safe directory name.
@@ -1184,6 +1222,74 @@ mod tests {
             .join(sanitise_uid("1.2.3.4.body-file"));
         assert!(!staged.exists(), "nothing is staged");
         assert!(REGISTRY.lock().unwrap().studies.is_empty());
+    }
+
+    /// A UID of `.` or `..` would make the study folder the staging root or
+    /// the storage root. The flush packages that folder and then deletes it.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn rejects_a_study_uid_that_names_the_staging_root_or_its_parent() {
+        for uid in [".", ".."] {
+            reset_storage();
+            clear_registry_for_test();
+            let storage = create_test_storage("dtj-dot-uid");
+            set_storage(storage.clone());
+            let dimse_dir = storage.ensure_dir_str("dimse").expect("dimse dir");
+            let temp_file = dimse_dir.join("CT.1.1.dcm");
+            seed_instance(&temp_file);
+
+            let mw = DimseToJmixMiddleware::new(DimseToJmixConfig {
+                idle_ms: 0,
+                sweep_interval_ms: 10_000,
+                ..DimseToJmixConfig::default()
+            });
+            let err = mw
+                .left(cstore_envelope(&temp_file.to_string_lossy(), uid, ""))
+                .await
+                .expect_err("unusable folder name");
+
+            assert!(
+                err.to_string().contains("not a usable folder name"),
+                "{err}"
+            );
+            assert!(REGISTRY.lock().unwrap().studies.is_empty(), "uid {uid}");
+            assert!(
+                !storage
+                    .subpath_str("jmix-staging")
+                    .join("CT.1.1.dcm")
+                    .exists(),
+                "uid {uid}"
+            );
+            assert!(!storage.subpath_str("CT.1.1.dcm").exists(), "uid {uid}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_never_replaces_or_follows_what_is_already_at_the_destination() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src = dir.path().join("instance.dcm");
+        std::fs::write(&src, b"instance").expect("write src");
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, b"untouched").expect("write target");
+        let dst = dir.path().join("staged.dcm");
+        std::os::unix::fs::symlink(&target, &dst).expect("plant symlink");
+
+        assert!(stage_instance(&src, &dst).is_err());
+        assert!(copy_to_new_file(&src, &dst).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn copy_to_new_file_copies_the_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src = dir.path().join("instance.dcm");
+        std::fs::write(&src, b"instance").expect("write src");
+        let dst = dir.path().join("staged.dcm");
+
+        copy_to_new_file(&src, &dst).expect("copy");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), b"instance");
     }
 
     /// Stage one instance under `study_uid`, then flush it with the log
