@@ -849,7 +849,9 @@ mod tests {
 
     /// A PACS often returns StudyDate, AccessionNumber or PatientID with no value, which
     /// `dicom_flatten` turns into `""` or `null`. The spec must not fail on them, and must leave
-    /// them out of the resource, because FHIR does not allow empty strings or nulls.
+    /// them out of the resource, because FHIR does not allow empty strings or nulls. A date
+    /// that cannot be reformatted is left out too. A multi-valued tag, which `dicom_flatten`
+    /// keeps as an array, is copied as is rather than turned into array indices.
     #[test]
     fn test_real_fhir_bundle_spec_leaves_out_empty_dicom_values() {
         let spec_path = format!(
@@ -868,7 +870,12 @@ mod tests {
                         "00100020": null,
                         "00080020": ""
                     },
-                    { "0020000D": "7.8.9" }
+                    { "0020000D": "7.8.9" },
+                    {
+                        "0020000D": "9.9",
+                        "00100020": ["P2", "P3"],
+                        "00080020": "202401"
+                    }
                 ]
             },
             "context": {}
@@ -905,6 +912,26 @@ mod tests {
                                 "value": "urn:oid:7.8.9"
                             }
                         ]
+                    }
+                },
+                {
+                    "resource": {
+                        "resourceType": "ImagingStudy",
+                        "status": "available",
+                        "id": "9.9",
+                        "identifier": [
+                            {
+                                "system": "urn:dicom:uid",
+                                "use": "official",
+                                "value": "urn:oid:9.9"
+                            }
+                        ],
+                        "subject": {
+                            "identifier": {
+                                "system": "http://hospital.example.org/patients",
+                                "value": ["P2", "P3"]
+                            }
+                        }
                     }
                 }
             ]
