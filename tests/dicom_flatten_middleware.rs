@@ -235,3 +235,75 @@ async fn test_dicom_flatten_both_sides() {
 
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+fn config_with_flatten_options(options: &str) -> String {
+    format!(
+        r#"
+        [proxy]
+        id = "dicom-flatten-test-options"
+        log_level = "info"
+        store_dir = "./tmp"
+
+        [network.default]
+        enable_wireguard = false
+        interface = "wg0"
+
+        [network.default.http]
+        bind_address = "127.0.0.1"
+        bind_port = 8083
+
+        [pipelines.flatten_opts]
+        description = "Test DICOM flatten option validation"
+        networks = ["default"]
+        endpoints = ["http_in"]
+        backends = ["echo_backend"]
+        middleware = ["flatten"]
+
+        [endpoints.http_in]
+        service = "http"
+        [endpoints.http_in.options]
+        path_prefix = "/dicom"
+
+        [backends.echo_backend]
+        service = "echo"
+        [backends.echo_backend.options]
+        path_prefix = "/echo"
+
+        [services.http]
+        module = ""
+
+        [services.echo]
+        module = ""
+
+        [middleware_types.dicom_flatten]
+        module = ""
+
+        [middleware.flatten]
+        type = "dicom_flatten"
+        [middleware.flatten.options]
+        {options}
+    "#
+    )
+}
+
+#[test]
+fn config_load_rejects_invalid_dicom_flatten_apply() {
+    let err = load_config_from_str(&config_with_flatten_options(r#"apply = "sideways""#))
+        .expect_err("invalid apply should be rejected");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("sideways"), "unexpected error: {msg}");
+}
+
+#[test]
+fn config_load_rejects_unknown_dicom_flatten_option() {
+    let err = load_config_from_str(&config_with_flatten_options(r#"aply = "left""#))
+        .expect_err("unknown option should be rejected");
+    let msg = format!("{err:?}");
+    assert!(msg.contains("aply"), "unexpected error: {msg}");
+}
+
+#[test]
+fn config_load_accepts_valid_dicom_flatten_apply() {
+    load_config_from_str(&config_with_flatten_options(r#"apply = "right""#))
+        .expect("valid apply should load");
+}

@@ -179,55 +179,78 @@ This middleware enables DICOMweb endpoints to communicate with traditional DICOM
 
 ## DICOM Flatten
 
-Flattens DICOM JSON structures for simplified processing, converting between standard DICOM JSON format (Part 18) and flat key-value pairs. Useful for downstream systems that require simplified DICOM data representation.
+Flattens standard DICOM JSON (PS3.18 `{vr, Value}` form) into simple tag-to-value pairs. Use it when a downstream transform or system wants plain values instead of the DICOM JSON structure. To convert back, use [DICOM Unflatten](#dicom-unflatten).
 
 ### Configuration
 
 Config keys:
-- `apply` (string, optional): When to apply - "left" (flatten requests), "right" (unflatten responses), or "both" (default)
+- `apply` (string, optional): which side to flatten. One of:
+  - `"left"`: flatten the request on its way to the backend.
+  - `"right"`: flatten the response on its way back to the client.
+  - `"both"` (default): flatten both.
+
+`apply` is case-insensitive. Any other value, or any other option key, rejects the config at load time.
 
 ### Example
 
 ```toml
-[middleware.dicom_flatten_example]
+[middleware.flatten_store]
 type = "dicom_flatten"
-[middleware.dicom_flatten_example.options]
-apply = "both"  # Flatten on request, unflatten on response
+[middleware.flatten_store.options]
+apply = "left"  # Flatten the incoming C-STORE dataset only
 ```
 
 ### Behavior
 
-**Flatten (left side):**
-- Converts standard DICOM JSON with `{vr, Value}` structure to simple key-value pairs
-- Tag ID → scalar value or nested structure for sequences
-- Person Name (PN) VR: Extracts "Alphabetic" field
-- Preserves VR metadata internally for reconstruction
-- Example: `{"00100020": {"vr": "LO", "Value": ["PID123"]}}` → `{"00100020": "PID123"}`
+**Request side (`left`):**
+- Flattens the `dataset` field (C-STORE) or, if there is none, the `identifier` field (C-FIND and similar).
+- Writes the result to both `original_data` and `normalized_data`, so the backend receives the flattened body.
+- Leaves the request unchanged if neither field is present or flattening fails.
 
-**Unflatten (right side):**
-- Reconstructs standard DICOM JSON from flattened form
-- Uses preserved VR metadata to restore proper structure
-- Recreates sequences (SQ) from nested arrays
-- Restores Person Name structure with Alphabetic field
-- Example: `{"00100020": "PID123"}` → `{"00100020": {"vr": "LO", "Value": ["PID123"]}}`
+**Response side (`right`):**
+- Flattens each item of a `matches` array, or the whole body if there is no `matches` array.
+- Leaves the response unchanged if the body is not a JSON object.
+- A JSON object body is always flattened, even if it is not DICOM JSON. Fields whose values are not objects are dropped, so `{"status": "ok"}` becomes `{}`. Use `apply = "left"` when the backend returns plain JSON.
 
-**Supported VR types:**
-- Scalars: LO, UI, SH, DA, TM, DT, PN (with special handling)
-- Sequences (SQ): Recursive flattening of nested items
-- Multi-valued: Arrays preserved as-is
-- Empty values: Handled as return keys
+**Flattening rules:**
+- Tag ID maps to a scalar value, or to an array for multi-valued attributes.
+- Person Name (PN): keeps the `Alphabetic` component.
+- Sequences (SQ): each item is flattened recursively.
+- An empty `Value` array becomes an empty string. A missing `Value` becomes `null`.
+- VRs that the standard dictionary cannot supply (private or unknown tags) are kept in a `__vr_metadata__` field so unflatten can rebuild them.
+- Example: `{"00100020": {"vr": "LO", "Value": ["PID123"]}}` becomes `{"00100020": "PID123"}`.
 
-**Snapshot preservation:**
-- Original data snapshot stored before transformation
-- Enables inspection of pre-transformation state
-- Compatible with debugging and log dump middleware
+**Snapshot preservation:** before the first change, the original `normalized_data` is copied to `normalized_snapshot`.
 
 ### Use Cases
 
-- Simplify DICOM data for frontend/API consumption
-- Bridge DICOM backends with systems expecting flat structures
-- Round-trip transformations: flatten for processing, unflatten for DICOM compliance
-- DICOM data export to simplified formats
+- Simplify DICOM data for frontend or API consumption.
+- Feed DICOM datasets to a JOLT transform with simple paths.
+- Round trips: flatten for processing, then unflatten for DICOM compliance.
+
+## DICOM Unflatten
+
+Rebuilds standard DICOM JSON from the flat form that [DICOM Flatten](#dicom-flatten) produces. VRs come from the standard dictionary, with `__vr_metadata__` as the fallback for private or unknown tags.
+
+### Configuration
+
+Config keys:
+- `apply` (string, optional): `"left"` or `"both"` (default). Both values unflatten the request on its way to the backend. Unflatten does not change responses, so `"right"` is rejected at config load.
+
+Any other option key rejects the config at load time.
+
+### Example
+
+```toml
+[middleware.unflatten_request]
+type = "dicom_unflatten"
+```
+
+### Behavior
+
+- Converts the whole request `normalized_data` and writes it to both `original_data` and `normalized_data`.
+- Fails the request if the body cannot be unflattened.
+- Example: `{"00100020": "PID123"}` becomes `{"00100020": {"vr": "LO", "Value": ["PID123"]}}`.
 
 ## JSON Extractor
 
