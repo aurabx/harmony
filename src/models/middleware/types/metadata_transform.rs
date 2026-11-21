@@ -1,5 +1,8 @@
 use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope};
 use crate::models::middleware::middleware::Middleware;
+use crate::models::middleware::types::transform::{
+    capacity_failure, default_timeout_ms, parse_timeout_ms,
+};
 use crate::utils::Error;
 use async_trait::async_trait;
 use harmony_transform::{JoltTransformEngine, TransformConfig};
@@ -20,6 +23,10 @@ pub struct MetadataTransformConfig {
     /// What to transform: "metadata" (legacy), "target_details" (new default)
     #[serde(default = "default_transform_target")]
     pub transform_target: String,
+    /// Time limit in milliseconds for one transform, including the wait for
+    /// a free transform slot. A timeout always fails the request.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 fn default_apply() -> String {
@@ -40,6 +47,7 @@ impl From<MetadataTransformConfig> for TransformConfig {
             spec_path: config.spec_path,
             apply: config.apply,
             fail_on_error: config.fail_on_error,
+            timeout_ms: config.timeout_ms,
         }
     }
 }
@@ -203,7 +211,7 @@ impl Middleware for MetadataTransformMiddleware {
                     "Metadata transform input: {}",
                     crate::logging::json_shape(&input_json)
                 );
-                match self.engine.transform(input_json) {
+                match self.engine.transform_bounded(input_json).await {
                     Ok(transformed) => {
                         tracing::debug!(
                             "Metadata transform output: {}",
@@ -239,6 +247,9 @@ impl Middleware for MetadataTransformMiddleware {
                             "Applied metadata transform to target_details on left side"
                         );
                     }
+                    Err(e) if e.is_capacity() => {
+                        return Err(capacity_failure("Metadata transform on left side", &e));
+                    }
                     Err(e) => {
                         let error_msg = format!("Metadata transform failed on left side: {}", e);
                         if self.engine.should_fail_on_error() {
@@ -263,7 +274,7 @@ impl Middleware for MetadataTransformMiddleware {
                     serde_json::Value::Object(map)
                 };
 
-                match self.engine.transform(metadata_json) {
+                match self.engine.transform_bounded(metadata_json).await {
                     Ok(transformed) => {
                         if let Some(obj) = transformed.as_object() {
                             for (key, value) in obj.iter() {
@@ -276,6 +287,9 @@ impl Middleware for MetadataTransformMiddleware {
                             }
                         }
                         tracing::debug!("Applied metadata transform on left side (legacy mode)");
+                    }
+                    Err(e) if e.is_capacity() => {
+                        return Err(capacity_failure("Metadata transform on left side", &e));
                     }
                     Err(e) => {
                         let error_msg = format!("Metadata transform failed on left side: {}", e);
@@ -317,7 +331,7 @@ impl Middleware for MetadataTransformMiddleware {
         };
 
         // Apply transform to metadata
-        match self.engine.transform(metadata_json) {
+        match self.engine.transform_bounded(metadata_json).await {
             Ok(transformed) => {
                 // Update metadata with transformed values (only string values)
                 if let Some(obj) = transformed.as_object() {
@@ -332,6 +346,9 @@ impl Middleware for MetadataTransformMiddleware {
                     }
                 }
                 tracing::debug!("Applied metadata transform on right side");
+            }
+            Err(e) if e.is_capacity() => {
+                return Err(capacity_failure("Metadata transform on right side", &e));
             }
             Err(e) => {
                 let error_msg = format!("Metadata transform failed on right side: {}", e);
@@ -385,11 +402,14 @@ pub fn parse_config(
         .map(|s| s.to_string())
         .unwrap_or_else(default_transform_target);
 
+    let timeout_ms = parse_timeout_ms(options)?;
+
     Ok(MetadataTransformConfig {
         spec_path,
         apply,
         fail_on_error,
         transform_target,
+        timeout_ms,
     })
 }
 
@@ -397,6 +417,7 @@ pub fn parse_config(
 mod tests {
     use super::*;
     use crate::models::envelope::envelope::RequestEnvelopeBuilder;
+    use harmony_transform::DEFAULT_TIMEOUT_MS;
     use serde_json::json;
     use std::fs;
     use tempfile::NamedTempFile;
@@ -424,6 +445,7 @@ mod tests {
             apply: "left".to_string(),
             fail_on_error: false,
             transform_target: "target_details".to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         })
         .unwrap();
 
@@ -469,6 +491,7 @@ mod tests {
             apply: "left".to_string(),
             fail_on_error: true,
             transform_target: "metadata".to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
 
         let middleware = MetadataTransformMiddleware::new(config).unwrap();
@@ -500,6 +523,7 @@ mod tests {
             apply: "right".to_string(),
             fail_on_error: true,
             transform_target: "metadata".to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
 
         let middleware = MetadataTransformMiddleware::new(config).unwrap();
@@ -555,6 +579,7 @@ mod tests {
             apply: "left".to_string(),
             fail_on_error: true,
             transform_target: "metadata".to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
 
         let middleware = MetadataTransformMiddleware::new(config).unwrap();
@@ -593,6 +618,7 @@ mod tests {
             apply: "left".to_string(),
             fail_on_error: true,
             transform_target: "metadata".to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
         let mw = MetadataTransformMiddleware::new(cfg).unwrap();
 
@@ -629,6 +655,100 @@ mod tests {
         assert!(config.fail_on_error); // default
     }
 
+    /// Builds middleware with no transform slots and no room to wait, so
+    /// every transform is turned away for lack of capacity. The crate tests
+    /// cover the timeout path; both are capacity errors to the middleware.
+    fn middleware_with_no_free_slot(
+        apply: &str,
+        transform_target: &str,
+    ) -> (MetadataTransformMiddleware, NamedTempFile) {
+        let spec = json!([{ "operation": "default", "spec": { "k": "v" } }]);
+        let temp_file = NamedTempFile::new().unwrap();
+        fs::write(&temp_file, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+        let config = MetadataTransformConfig {
+            spec_path: temp_file.path().to_string_lossy().to_string(),
+            apply: apply.to_string(),
+            fail_on_error: false,
+            transform_target: transform_target.to_string(),
+            timeout_ms: 20,
+        };
+        let engine = JoltTransformEngine::new(config.into())
+            .unwrap()
+            .with_slots(harmony_transform::TransformSlots::new(0));
+        (
+            MetadataTransformMiddleware {
+                engine,
+                transform_target: transform_target.to_string(),
+            },
+            temp_file,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_left_capacity_failure_fails_even_when_fail_on_error_is_false() {
+        use crate::models::middleware::TransformTimeout;
+        for target in ["target_details", "metadata"] {
+            let (middleware, _spec) = middleware_with_no_free_slot("left", target);
+
+            let err = middleware
+                .left(create_test_envelope(HashMap::new()))
+                .await
+                .err()
+                .expect("a capacity failure must fail the request");
+
+            assert!(
+                err.downcast_ref::<TransformTimeout>().is_some(),
+                "{target}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_right_capacity_failure_fails_even_when_fail_on_error_is_false() {
+        use crate::models::middleware::TransformTimeout;
+        let (middleware, _spec) = middleware_with_no_free_slot("right", "metadata");
+        let request = create_test_envelope(HashMap::new());
+        let response = crate::models::envelope::envelope::ResponseEnvelope {
+            request_details: request.request_details,
+            response_details: crate::models::envelope::envelope::ResponseDetails {
+                status: 200,
+                headers: HashMap::new(),
+                metadata: HashMap::new(),
+            },
+            command: request.command,
+            original_data: request.original_data,
+            normalized_data: request.normalized_data,
+            normalized_snapshot: request.normalized_snapshot,
+            in_process: Default::default(),
+        };
+
+        let err = middleware
+            .right(response)
+            .await
+            .err()
+            .expect("a capacity failure must fail the request");
+
+        assert!(err.downcast_ref::<TransformTimeout>().is_some(), "{err}");
+    }
+
+    #[test]
+    fn test_parse_config_rejects_bad_timeout_ms() {
+        let mut options = HashMap::new();
+        options.insert("spec_path".to_string(), json!("/path/to/spec.json"));
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("2500"),
+            json!(null),
+            json!(harmony_transform::MAX_TIMEOUT_MS + 1),
+        ] {
+            options.insert("timeout_ms".to_string(), bad.clone());
+            let err = parse_config(&options, None).expect_err("bad timeout_ms");
+            assert!(err.contains("timeout_ms"), "{bad}: {err}");
+        }
+    }
+
     #[test]
     fn test_parse_config_missing_spec_path() {
         let options = HashMap::new();
@@ -658,6 +778,7 @@ mod tests {
             apply: "left".into(),
             fail_on_error: true,
             transform_target: "target_details".to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
         let mw = MetadataTransformMiddleware::new(cfg).unwrap();
         let out = mw.left(env).await.unwrap();
@@ -678,6 +799,7 @@ mod tests {
             apply: "left".into(),
             fail_on_error: true,
             transform_target: "target_details".to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
         MetadataTransformMiddleware::new(cfg).unwrap()
     }
