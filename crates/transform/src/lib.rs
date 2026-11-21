@@ -342,6 +342,7 @@ mod tests {
     /// FHIR Bundle. `dicom_flatten` runs before it in the pipeline, so each
     /// match maps a tag to a plain value. The spec writes the Bundle at the top
     /// level, and the middleware uses the whole output when `data` is absent.
+    /// Two matches check that each entry keeps its own values.
     #[test]
     fn test_parse_real_dicom_to_fhir_bundle_spec() {
         let spec_path = format!(
@@ -359,6 +360,12 @@ mod tests {
                         "00080050": "ACC1",
                         "00100020": "PID156695",
                         "00080020": "20241015"
+                    },
+                    {
+                        "0020000D": "4.5.6",
+                        "00080050": "ACC2",
+                        "00100020": "PID2",
+                        "00080020": "20250102"
                     }
                 ]
             },
@@ -394,6 +401,32 @@ mod tests {
                             }
                         },
                         "started": "2024-10-15"
+                    }
+                },
+                {
+                    "resource": {
+                        "resourceType": "ImagingStudy",
+                        "status": "available",
+                        "id": "4.5.6",
+                        "identifier": [
+                            {
+                                "system": "urn:dicom:uid",
+                                "use": "official",
+                                "value": "urn:oid:4.5.6"
+                            },
+                            {
+                                "system": "http://hospital.example.org/accession",
+                                "use": "usual",
+                                "value": "ACC2"
+                            }
+                        ],
+                        "subject": {
+                            "identifier": {
+                                "system": "http://hospital.example.org/patients",
+                                "value": "PID2"
+                            }
+                        },
+                        "started": "2025-01-02"
                     }
                 }
             ]
