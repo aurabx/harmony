@@ -299,8 +299,10 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Runs the real fhir_dicom example spec with the `{data, context}` input
+    /// the transform middleware builds. The spec copies query metadata from
+    /// `context.target_details` into a DIMSE identifier under `data`.
     #[test]
-    #[ignore] // Broken: test input does not match spec structure - needs fixing
     fn test_parse_real_fhir_to_dicom_params_spec() {
         let spec_path = format!(
             "{}/../../../harmony-examples/pipelines/fhir_dicom/transforms/fhir_to_dicom_params.json",
@@ -310,49 +312,92 @@ mod tests {
             .expect("should parse real fhir_to_dicom_params.json");
 
         let input = json!({
-            "full_path": "/fhir/ImagingStudy?patient=PID156695",
-            "path": "ImagingStudy",
-            "headers": {},
-            "original_data": {}
+            "data": {},
+            "context": {
+                "target_details": {
+                    "metadata": {
+                        "PatientID": "PID156695",
+                        "StudyInstanceUID": "1.2.3"
+                    }
+                }
+            }
         });
         let out = engine.transform(input).expect("transform ok");
-        // Should produce an object
-        assert!(out.is_object());
+
+        let expected = json!({
+            "data": {
+                "dimse_identifier": {
+                    "00100020": { "vr": "LO", "Value": ["PID156695"] },
+                    "0020000D": { "vr": "UI", "Value": ["1.2.3"] },
+                    "00080060": { "vr": "CS", "Value": [] },
+                    "00080020": { "vr": "DA", "Value": [] },
+                    "00080050": { "vr": "SH", "Value": [] }
+                }
+            }
+        });
+        assert_eq!(out, expected);
     }
 
-    #[ignore] // Broken: test expects wrong output path - needs fixing
+    /// Runs the real fhir_dicom example spec that turns C-FIND matches into a
+    /// FHIR Bundle. `dicom_flatten` runs before it in the pipeline, so each
+    /// match maps a tag to a plain value. The spec writes the Bundle at the top
+    /// level, and the middleware uses the whole output when `data` is absent.
     #[test]
-    fn test_parse_real_dicom_to_imagingstudy_spec() {
+    fn test_parse_real_dicom_to_fhir_bundle_spec() {
         let spec_path = format!(
-            "{}/../../../harmony-examples/pipelines/fhir_dicom/transforms/dicom_to_imagingstudy_simple.json",
+            "{}/../../../harmony-examples/pipelines/fhir_dicom/transforms/dicom_to_fhir_bundle.json",
             env!("CARGO_MANIFEST_DIR")
         );
         let engine = JoltTransformEngine::from_spec_path(&spec_path)
-            .expect("should parse real dicom_to_imagingstudy_simple.json");
+            .expect("should parse real dicom_to_fhir_bundle.json");
 
-        // Build a minimal mock DICOM find response compatible with the spec
         let input = json!({
-            "operation": "find",
-            "success": true,
-            "matches": [
+            "data": {
+                "matches": [
+                    {
+                        "0020000D": "1.2.3",
+                        "00080050": "ACC1",
+                        "00100020": "PID156695",
+                        "00080020": "20241015"
+                    }
+                ]
+            },
+            "context": {}
+        });
+        let out = engine.transform(input).expect("transform ok");
+
+        let expected = json!({
+            "resourceType": "Bundle",
+            "type": "collection",
+            "entry": [
                 {
-                    "0020000D": {"vr": "UI", "Value": ["1.2.3"]},
-                    "00100020": {"vr": "LO", "Value": ["PID156695"]},
-                    "00100010": {"vr": "PN", "Value": [{"Alphabetic": "Doe^John"}]},
-                    "00080020": {"vr": "DA", "Value": ["20241015"]},
-                    "00080030": {"vr": "TM", "Value": ["120000"]},
-                    "00081030": {"vr": "LO", "Value": ["Mock CT Study"]},
-                    "00200010": {"vr": "SH", "Value": ["1"]}
+                    "resource": {
+                        "resourceType": "ImagingStudy",
+                        "status": "available",
+                        "id": "1.2.3",
+                        "identifier": [
+                            {
+                                "system": "urn:dicom:uid",
+                                "use": "official",
+                                "value": "urn:oid:1.2.3"
+                            },
+                            {
+                                "system": "http://hospital.example.org/accession",
+                                "use": "usual",
+                                "value": "ACC1"
+                            }
+                        ],
+                        "subject": {
+                            "identifier": {
+                                "system": "http://hospital.example.org/patients",
+                                "value": "PID156695"
+                            }
+                        },
+                        "started": "2024-10-15"
+                    }
                 }
             ]
         });
-
-        let out = engine.transform(input).expect("transform ok");
-        // Should produce a Bundle with an ImagingStudy entry
-        assert_eq!(
-            out.get("resourceType").and_then(|v| v.as_str()),
-            Some("Bundle")
-        );
-        assert!(out.get("entry").and_then(|v| v.as_array()).is_some());
+        assert_eq!(out, expected);
     }
 }
