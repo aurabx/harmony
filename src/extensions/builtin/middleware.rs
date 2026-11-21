@@ -174,8 +174,8 @@ impl MiddlewareFactory for DimseToJmixFactory {
         ))
     }
 
-    /// Parses only. `DimseToJmixMiddleware::new` starts the process-wide sweep
-    /// task, which validation must not do.
+    /// Rejects the options removed in AURA-2419. Config validation checks
+    /// separately that the pipeline has a study-mode `dicom_scp` endpoint.
     fn validate_config(
         &self,
         options: &HashMap<String, Value>,
