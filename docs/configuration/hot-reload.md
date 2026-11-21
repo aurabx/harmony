@@ -2,7 +2,7 @@
 title: Hot Configuration Reload
 description: Which configuration changes reload without a restart, and how to use reload.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Configuration
 related:
   - configuration/configuration-file.md
@@ -40,10 +40,11 @@ When a watched file changes, Harmony:
 | `[middleware]`, `[policies]`, `[rules]` | Zero downtime |
 | `[pipelines]`, `[endpoints]`, `[backends]` | Zero downtime, except DIMSE listener changes (see below) |
 | `[authentications]`, `[targets]`, `[peers]`, `[management]` | Zero downtime |
+| `proxy.content_limits.max_body_size` | Zero downtime |
 | `[network.<name>]`, any field | Restarts that network |
 | New or removed `[network.<name>]` | Starts or stops that network |
 | `[mesh]`, `[ingress]`, `[egress]`, `[remote_ingress]` | Restarts every network |
-| `[logging]`, `[storage]`, `[provider]`, `[proxy]`, `[runbeam]`, `[services]`, `[middleware_types]`, `[extensions]` | Process restart needed for full effect |
+| `[logging]`, `[storage]`, `[provider]`, `[proxy]` (other than `max_body_size`), `[runbeam]`, `[services]`, `[middleware_types]`, `[extensions]` | Process restart needed for full effect |
 
 Some pipeline, endpoint and backend changes also restart a network:
 
