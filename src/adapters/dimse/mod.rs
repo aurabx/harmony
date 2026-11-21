@@ -1,6 +1,7 @@
 pub mod envelope_unwrapper;
 pub mod query_provider;
 mod status_mapper;
+pub(crate) mod study_collector;
 
 use crate::adapters::ProtocolAdapter;
 use crate::config::config::Config;
@@ -11,6 +12,7 @@ use query_provider::DimseOp;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use study_collector::{RootRegistration, StudyCollector};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +43,17 @@ pub(crate) struct ScpEndpointConfig {
 }
 
 impl ScpEndpointConfig {
+    /// Whether this is a `dicom_scp` endpoint with `store_unit = "study"`.
+    pub(crate) fn store_unit_is_study(&self) -> bool {
+        self.backend_name.is_none()
+            && matches!(
+                crate::models::services::types::dicom_scp::parse_store_unit(&self.options),
+                Ok(crate::models::services::types::dicom_scp::StoreUnit::Study(
+                    _
+                ))
+            )
+    }
+
     /// The config block that sets this listener's options, for messages.
     pub(crate) fn config_label(&self) -> String {
         match &self.backend_name {
@@ -196,6 +209,79 @@ pub(crate) fn dcmtk_ip_rule_conflict(config: &Config, dcmtk: &ListenerGroup) -> 
         ));
     }
     None
+}
+
+/// Why the DCMTK listener `dcmtk` would swallow a study-mode endpoint, if it
+/// would.
+///
+/// DCMTK `storescp` writes instances without the DIMSE adapter, so nothing
+/// would collect them. It binds every interface, so it takes its port for
+/// every listener on that port, in any network, as in
+/// `dcmtk_ip_rule_conflict`. Returns `None` when `dcmtk` is not served by
+/// DCMTK or no endpoint on its port uses `store_unit = "study"`.
+pub(crate) fn dcmtk_study_conflict(config: &Config, dcmtk: &ListenerGroup) -> Option<String> {
+    let (trigger, option) = dcmtk.dcmtk_trigger()?;
+    let groups = all_listener_groups(config);
+    let study = groups
+        .iter()
+        .filter(|g| g.port == dcmtk.port)
+        .flat_map(|g| g.endpoints.iter())
+        .find(|ep| ep.store_unit_is_study())?;
+    Some(format!(
+        "{} (pipeline '{}') sets store_unit = \"study\", but DIMSE port {} is served by \
+         DCMTK storescp, which runs no pipeline. '{}' on {} turns DCMTK on. \
+         Set use_dcmtk_store = false there, or use store_unit = \"instance\"",
+        study.config_label(),
+        study.pipeline_name,
+        dcmtk.port,
+        option,
+        trigger.config_label()
+    ))
+}
+
+/// A study collector made ready for one study-mode endpoint, before its
+/// sweep task starts.
+struct PreparedCollector {
+    pipeline: String,
+    endpoint: String,
+    collector: Arc<StudyCollector>,
+    registration: RootRegistration,
+}
+
+/// Make the study collectors for the study-mode endpoints of `group`.
+///
+/// Fails when one cannot be made. The listener must then not start, because
+/// its study-mode endpoint would have nowhere to put instances.
+fn prepare_study_collectors(group: &ListenerGroup) -> Result<Vec<PreparedCollector>, String> {
+    use crate::models::services::types::dicom_scp::{parse_store_unit, StoreUnit};
+
+    let mut prepared = Vec::new();
+    for ep in &group.endpoints {
+        if ep.backend_name.is_some() {
+            continue;
+        }
+        let settings = match parse_store_unit(&ep.options) {
+            Ok(StoreUnit::Study(settings)) => settings,
+            Ok(StoreUnit::Instance) => continue,
+            Err(e) => return Err(format!("{}: {}", ep.config_label(), e)),
+        };
+        let root = StudyCollector::root_for(&ep.pipeline_name)
+            .map_err(|e| format!("{}: {}", ep.config_label(), e))?;
+        let collector = StudyCollector::new(root, settings);
+        let registration = collector
+            .register(&ep.pipeline_name)
+            .map_err(|e| format!("{}: {}", ep.config_label(), e))?;
+        collector
+            .prepare()
+            .map_err(|e| format!("{}: {}", ep.config_label(), e))?;
+        prepared.push(PreparedCollector {
+            pipeline: ep.pipeline_name.clone(),
+            endpoint: ep.endpoint_name.clone(),
+            collector: Arc::new(collector),
+            registration,
+        });
+    }
+    Ok(prepared)
 }
 
 /// Every `dicom_scp` endpoint and legacy persistent SCP backend on the
@@ -680,6 +766,16 @@ impl ProtocolAdapter for DimseAdapter {
                     }
                 }
 
+                if let Some(reason) = dcmtk_study_conflict(&config, group) {
+                    tracing::error!(
+                        "Refusing to start DCMTK storescp on {}:{}: {}",
+                        bind_addr,
+                        port,
+                        reason
+                    );
+                    continue;
+                }
+
                 let key = format!("{}:{}", bind_addr, port);
                 if !Self::register_scp(key.clone()) {
                     tracing::info!(
@@ -689,6 +785,29 @@ impl ProtocolAdapter for DimseAdapter {
                     );
                     continue;
                 }
+
+                let prepared = match prepare_study_collectors(group) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        Self::unregister_scp(&key);
+                        tracing::error!(
+                            "Refusing to start the DIMSE SCP on {}:{}: study collection cannot start: {}",
+                            bind_addr,
+                            port,
+                            e
+                        );
+                        continue;
+                    }
+                };
+                let collectors: HashMap<(String, String), Arc<StudyCollector>> = prepared
+                    .iter()
+                    .map(|p| {
+                        (
+                            (p.pipeline.clone(), p.endpoint.clone()),
+                            Arc::clone(&p.collector),
+                        )
+                    })
+                    .collect();
 
                 let local_aet = dimse_config.local_aet.clone();
 
@@ -710,6 +829,7 @@ impl ProtocolAdapter for DimseAdapter {
                         *port,
                         dimse_config,
                         routes,
+                        collectors,
                         shutdown_clone.clone(),
                     )
                     .await
@@ -720,6 +840,16 @@ impl ProtocolAdapter for DimseAdapter {
                         // Tracked before the readiness wait, so the task is
                         // aborted with the others if this one is aborted.
                         scp_handles.0.push(h);
+                        for p in prepared {
+                            let runner = Arc::new(query_provider::PipelineStudyRunner::new(
+                                p.pipeline, p.endpoint,
+                            ));
+                            scp_handles.0.push(p.collector.spawn(
+                                p.registration,
+                                runner,
+                                shutdown_clone.clone(),
+                            ));
+                        }
                         // Best effort: try to connect to the listening port.
                         Self::wait_for_scp_ready(*bind_addr, *port).await;
                     }
@@ -776,18 +906,21 @@ async fn supervise_child(
 }
 
 /// Build a multiplexing query provider from the given operation routes.
+/// `collectors` holds the study collector of each study-mode endpoint.
 fn build_provider(
     routes: Vec<(String, String, Vec<DimseOp>)>,
+    collectors: &HashMap<(String, String), Arc<StudyCollector>>,
 ) -> Arc<dyn dimse::scp::QueryProvider> {
     if routes.len() == 1 && routes[0].2.is_empty() {
         // Single endpoint with no explicit ops -- use a direct provider
         // (backward compat: the pipeline handles everything)
-        Arc::new(query_provider::PipelineQueryProvider::new(
-            routes[0].0.clone(),
-            routes[0].1.clone(),
-        ))
+        let key = (routes[0].0.clone(), routes[0].1.clone());
+        Arc::new(
+            query_provider::PipelineQueryProvider::new(key.0.clone(), key.1.clone())
+                .with_study_collector(collectors.get(&key).cloned()),
+        )
     } else {
-        Arc::new(query_provider::MultiplexingQueryProvider::new(routes))
+        Arc::new(query_provider::MultiplexingQueryProvider::new_with_collectors(routes, collectors))
     }
 }
 
@@ -839,7 +972,10 @@ impl DimseAdapter {
                         "Failed to spawn storescp: {} -- falling back to internal SCP",
                         e
                     );
-                    let provider = build_provider(routes);
+                    // A port with a study-mode endpoint never reaches DCMTK
+                    // (see dcmtk_study_conflict), so this fallback collects
+                    // no studies.
+                    let provider = build_provider(routes, &HashMap::new());
                     let scp = dimse::DimseScp::new(dimse_config, provider);
                     if let Err(e2) = scp.run(shutdown).await {
                         tracing::error!("DIMSE SCP '{}' failed: {}", local_aet, e2);
@@ -861,6 +997,7 @@ impl DimseAdapter {
         port: u16,
         dimse_config: dimse::DimseConfig,
         routes: Vec<(String, String, Vec<DimseOp>)>,
+        collectors: HashMap<(String, String), Arc<StudyCollector>>,
         shutdown: CancellationToken,
     ) -> anyhow::Result<JoinHandle<()>> {
         // Built before spawning so the address is released even if the task
@@ -868,7 +1005,7 @@ impl DimseAdapter {
         let registration = ScpRegistration(key);
         let handle = tokio::spawn(async move {
             let _registration = registration;
-            let provider = build_provider(routes);
+            let provider = build_provider(routes, &collectors);
             let scp = dimse::DimseScp::new(dimse_config, provider);
 
             tracing::info!(

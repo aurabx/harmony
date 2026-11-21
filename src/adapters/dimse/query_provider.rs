@@ -1,9 +1,10 @@
 use crate::adapters::dimse::envelope_unwrapper::{unwrap_response, UnwrappedContent};
 use crate::adapters::dimse::status_mapper;
+use crate::adapters::dimse::study_collector::{StudyCollector, StudyRun, StudyRunner};
 use crate::config::config::Config;
 use crate::globals::{get_config, get_storage};
 use crate::models::envelope::command::{Command, Operation};
-use crate::models::envelope::envelope::{LocalInstanceFile, ResponseEnvelope};
+use crate::models::envelope::envelope::{LocalInstanceFile, RequestInProcess, ResponseEnvelope};
 use crate::models::middleware::types::policies::IpAccessRules;
 use crate::models::middleware::DicomObjectNotFound;
 use crate::models::protocol::{Protocol, ProtocolCtx};
@@ -239,8 +240,7 @@ impl InlineInstance {
 /// failure, an early error, or a success. Without this, a denied client could
 /// fill the disk and leave unvetted PHI on it.
 ///
-/// A missing file is not an error. `dimse_to_jmix` moves the file into its
-/// staging folder while the pipeline runs.
+/// A missing file is not an error.
 struct StoredInstanceCopy {
     path: PathBuf,
     kept: bool,
@@ -286,6 +286,9 @@ impl Drop for StoredInstanceCopy {
 pub struct PipelineQueryProvider {
     pipeline: String,
     endpoint: String,
+    /// Set for an endpoint with `store_unit = "study"`. A C-STORE then goes
+    /// into the collector instead of running the pipeline.
+    study_collector: Option<Arc<StudyCollector>>,
 }
 
 impl PipelineQueryProvider {
@@ -293,7 +296,14 @@ impl PipelineQueryProvider {
         Self {
             pipeline: pipeline.into(),
             endpoint: endpoint.into(),
+            study_collector: None,
         }
+    }
+
+    /// Send this endpoint's C-STOREs to `collector`, when it has one.
+    pub(crate) fn with_study_collector(mut self, collector: Option<Arc<StudyCollector>>) -> Self {
+        self.study_collector = collector;
+        self
     }
 
     /// Whether a peer at `ip` may open an association, judged by this
@@ -359,9 +369,9 @@ impl PipelineQueryProvider {
     ///
     /// Converts DIMSE operation to protocol context, builds envelope via service,
     /// executes pipeline, and returns response envelope.
-    /// `local_instance` is the adapter's copy of a received C-STORE
-    /// instance. Middleware and backends read the instance from it, never
-    /// from a path in the body.
+    /// `in_process` holds the adapter's copy of a received C-STORE instance,
+    /// or the folder of a collected study. Middleware and backends read them
+    /// from there, never from a path in the body.
     ///
     /// Returns `None` when the request matched nothing (see `is_no_match`).
     async fn run(
@@ -370,7 +380,7 @@ impl PipelineQueryProvider {
         command: Command,
         body: serde_json::Value,
         mut meta: HashMap<String, String>,
-        local_instance: Option<LocalInstanceFile>,
+        in_process: RequestInProcess,
     ) -> DimseResult<Option<ResponseEnvelope<Vec<u8>>>> {
         // Resolve endpoint service and options
         let endpoint = config.endpoints.get(&self.endpoint).ok_or_else(|| {
@@ -400,7 +410,7 @@ impl PipelineQueryProvider {
             .build_protocol_envelope(ctx.clone(), options)
             .await
             .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
-        request_envelope.in_process.local_instance = local_instance;
+        request_envelope.in_process = in_process;
 
         // Get pipeline configuration
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
@@ -549,7 +559,7 @@ impl PipelineQueryProvider {
         command: Command,
         body: serde_json::Value,
         mut meta: HashMap<String, String>,
-        local_instance: Option<LocalInstanceFile>,
+        in_process: RequestInProcess,
     ) -> DimseResult<ResponseEnvelope<Vec<u8>>> {
         use futures_util::StreamExt;
 
@@ -578,7 +588,7 @@ impl PipelineQueryProvider {
             .build_protocol_envelope(ctx.clone(), options)
             .await
             .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
-        request_envelope.in_process.local_instance = local_instance;
+        request_envelope.in_process = in_process;
 
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
             DimseError::operation_failed(format!("Pipeline '{}' not found", self.pipeline))
@@ -779,6 +789,97 @@ impl PipelineQueryProvider {
             "C-STORE failed: the receiver reported that the instance was not stored: {:?}",
             reason
         )))
+    }
+
+    /// Run a C-STORE pipeline, for one instance or a whole study, and decide
+    /// from its response whether the store reached its destination.
+    ///
+    /// `streaming` dispatches to the streaming executor, for a pipeline whose
+    /// backend needs it.
+    async fn run_store(
+        &self,
+        config: &Config,
+        streaming: bool,
+        body: serde_json::Value,
+        meta: HashMap<String, String>,
+        in_process: RequestInProcess,
+    ) -> DimseResult<()> {
+        let command = Command::new(Operation::Store).with_source("dimse_adapter");
+        let response = if streaming {
+            tracing::info!("Using streaming pipeline for C-STORE");
+            self.run_streaming_response(config, command, body, meta, in_process)
+                .await?
+        } else {
+            self.run(config, command, body, meta, in_process)
+                .await?
+                .ok_or_else(|| PipelineFailure::NoMatches.into_error())?
+        };
+        Self::check_store_response(&response)
+    }
+
+    /// Answer a C-STORE for a `store_unit = "study"` endpoint by writing the
+    /// instance into its study folder. The pipeline runs later, once for the
+    /// study (see `study_collector`). The peer was already admitted by
+    /// `admit_peer`.
+    async fn store_into_study(
+        collector: &Arc<StudyCollector>,
+        peer_addr: SocketAddr,
+        dataset: DatasetStream,
+    ) -> DimseResult<()> {
+        let ds_meta = dataset.metadata();
+        let study_uid = ds_meta.study_instance_uid.clone().ok_or_else(|| {
+            DimseError::operation_failed("C-STORE has no StudyInstanceUID to collect the study by")
+        })?;
+        let sop_uid = ds_meta
+            .sop_instance_uid
+            .clone()
+            .ok_or_else(|| DimseError::operation_failed("C-STORE has no SOP Instance UID"))?;
+
+        // Removed on drop, after the instance is linked into its study.
+        let stored_copy = StoredInstanceCopy::new(
+            dataset
+                .to_temp_file(&collector.incoming_dir())
+                .await
+                .map_err(|e| DimseError::operation_failed(format!("store dataset: {}", e)))?,
+        );
+        let instance = stored_copy.path().to_path_buf();
+        let collector = Arc::clone(collector);
+        let peer = peer_meta(peer_addr);
+        tokio::task::spawn_blocking(move || collector.stage(&instance, &study_uid, &sop_uid, peer))
+            .await
+            .map_err(|e| {
+                DimseError::operation_failed(format!("C-STORE study staging stopped: {}", e))
+            })?
+            .map_err(|e| {
+                DimseError::operation_failed(format!("C-STORE study staging failed: {}", e))
+            })
+    }
+
+    /// Run the pipeline once for a collected study.
+    ///
+    /// The body describes the study and holds no host path. Middleware
+    /// reads the study folder from `RequestInProcess::local_study`.
+    pub(crate) async fn run_study(&self, config: &Config, run: StudyRun) -> DimseResult<()> {
+        let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
+            DimseError::operation_failed(format!("Pipeline '{}' not found", self.pipeline))
+        })?;
+        let streaming = PipelineExecutor::is_streaming_pipeline(pipeline_cfg, config);
+        tracing::info!(
+            "Running pipeline '{}' once for collected study claim {} ({} instance(s))",
+            self.pipeline,
+            run.claim_id,
+            run.instance_count
+        );
+        let body = serde_json::json!({
+            "store_unit": "study",
+            "instance_count": run.instance_count,
+        });
+        let in_process = RequestInProcess {
+            local_study: Some(run.local_study),
+            ..Default::default()
+        };
+        self.run_store(config, streaming, body, run.meta, in_process)
+            .await
     }
 
     /// The datasets for a `run` result. A run that matched nothing has none.
@@ -1109,7 +1210,9 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
             tracing::info!("Using streaming pipeline for C-FIND");
             self.run_streaming(&config, command, body, meta).await
         } else {
-            let response_envelope = self.run(&config, command, body, meta, None).await?;
+            let response_envelope = self
+                .run(&config, command, body, meta, RequestInProcess::default())
+                .await?;
             let datasets = Self::run_result_to_datasets(response_envelope, operation).await?;
             Ok(dataset_stream_from_vec(datasets))
         }
@@ -1148,7 +1251,7 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
                 Command::new(Operation::Move).with_source("dimse_adapter"),
                 body,
                 meta,
-                None,
+                RequestInProcess::default(),
             )
             .await?;
 
@@ -1198,7 +1301,9 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
                 self.run_streaming(&config, command, body, meta).await?,
             ))
         } else {
-            let response_envelope = self.run(&config, command, body, meta, None).await?;
+            let response_envelope = self
+                .run(&config, command, body, meta, RequestInProcess::default())
+                .await?;
             let datasets = Self::run_result_to_datasets(response_envelope, operation).await?;
             Ok(RetrieveStream::from_vec(datasets))
         }
@@ -1214,6 +1319,10 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
     }
 
     async fn store(&self, peer_addr: SocketAddr, dataset: DatasetStream) -> DimseResult<()> {
+        if let Some(collector) = &self.study_collector {
+            return Self::store_into_study(collector, peer_addr, dataset).await;
+        }
+
         // Resolve storage directory using global storage backend if available, otherwise fallback
         let target_dir = if let Some(storage) = get_storage() {
             // For filesystem backend, ensure_dir_str returns the full path
@@ -1305,19 +1414,12 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
             inline_instance,
         );
 
-        let command = Command::new(Operation::Store).with_source("dimse_adapter");
-        let local_instance = Some(LocalInstanceFile::new(temp_file.to_path_buf()));
-        let response = if streaming {
-            tracing::info!("Using streaming pipeline for C-STORE");
-            self.run_streaming_response(&config, command, body, meta, local_instance)
-                .await?
-        } else {
-            self.run(&config, command, body, meta, local_instance)
-                .await?
-                .ok_or_else(|| PipelineFailure::NoMatches.into_error())?
+        let in_process = RequestInProcess {
+            local_instance: Some(LocalInstanceFile::new(temp_file.to_path_buf())),
+            ..Default::default()
         };
-
-        Self::check_store_response(&response)?;
+        self.run_store(&config, streaming, body, meta, in_process)
+            .await?;
         // A dicom_scp pipeline with no backend uses this copy as its store
         // (AURA-2083, tests/dicom/cstore_filesystem.rs). `pipeline_cfg` is from
         // the snapshot the pipeline ran with, so a reload during the store
@@ -1326,6 +1428,31 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
             stored_copy.keep();
         }
         Ok(())
+    }
+}
+
+/// Runs a collected study through the endpoint's pipeline, under the config
+/// in force when the run starts.
+pub(crate) struct PipelineStudyRunner {
+    provider: PipelineQueryProvider,
+}
+
+impl PipelineStudyRunner {
+    pub(crate) fn new(pipeline: impl Into<String>, endpoint: impl Into<String>) -> Self {
+        Self {
+            provider: PipelineQueryProvider::new(pipeline, endpoint),
+        }
+    }
+}
+
+#[async_trait]
+impl StudyRunner for PipelineStudyRunner {
+    async fn run_study(&self, run: StudyRun) -> Result<(), String> {
+        let config = get_config().ok_or_else(|| "Global config not set".to_string())?;
+        self.provider
+            .run_study(&config, run)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1367,6 +1494,15 @@ impl MultiplexingQueryProvider {
     /// (enable_find, enable_store, etc.). The first endpoint to claim an
     /// operation wins; duplicates are logged as warnings.
     pub fn new(routes: Vec<(String, String, Vec<DimseOp>)>) -> Self {
+        Self::new_with_collectors(routes, &HashMap::new())
+    }
+
+    /// As `new`, with the study collector of each `(pipeline, endpoint)` in
+    /// study mode.
+    pub(crate) fn new_with_collectors(
+        routes: Vec<(String, String, Vec<DimseOp>)>,
+        collectors: &HashMap<(String, String), Arc<StudyCollector>>,
+    ) -> Self {
         assert!(
             !routes.is_empty(),
             "MultiplexingQueryProvider requires at least one route"
@@ -1377,10 +1513,13 @@ impl MultiplexingQueryProvider {
         let mut all: Vec<Arc<PipelineQueryProvider>> = Vec::new();
 
         for (pipeline, endpoint, ops) in routes {
-            let provider = Arc::new(PipelineQueryProvider::new(
-                pipeline.clone(),
-                endpoint.clone(),
-            ));
+            let collector = collectors
+                .get(&(pipeline.clone(), endpoint.clone()))
+                .cloned();
+            let provider = Arc::new(
+                PipelineQueryProvider::new(pipeline.clone(), endpoint.clone())
+                    .with_study_collector(collector),
+            );
 
             if fallback.is_none() {
                 fallback = Some(Arc::clone(&provider));
