@@ -37,6 +37,112 @@ pub struct DicomScpEndpoint {
     pub storage_dir: Option<String>,
 }
 
+/// What one pipeline run of a `dicom_scp` endpoint covers for C-STORE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreUnit {
+    /// Each C-STORE instance runs the pipeline once. This is the default.
+    Instance,
+    /// The DIMSE adapter collects a study's instances on disk, answers each
+    /// C-STORE once its instance is written, and runs the pipeline once per
+    /// study.
+    Study(StudyCollectionSettings),
+}
+
+/// Settings for `store_unit = "study"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudyCollectionSettings {
+    /// How long a study must receive no instance before its pipeline runs.
+    pub idle: std::time::Duration,
+    /// How many pipeline runs a study gets before it moves to `failed/`.
+    pub max_attempts: u32,
+    /// The wait after the first failed run. Each later failure doubles it.
+    pub retry_base: std::time::Duration,
+}
+
+impl Default for StudyCollectionSettings {
+    fn default() -> Self {
+        Self {
+            idle: std::time::Duration::from_millis(DEFAULT_STUDY_IDLE_MS),
+            max_attempts: DEFAULT_STUDY_MAX_ATTEMPTS,
+            retry_base: std::time::Duration::from_millis(DEFAULT_STUDY_RETRY_BASE_MS),
+        }
+    }
+}
+
+const DEFAULT_STUDY_IDLE_MS: u64 = 3000;
+const DEFAULT_STUDY_MAX_ATTEMPTS: u32 = 5;
+const DEFAULT_STUDY_RETRY_BASE_MS: u64 = 1000;
+
+/// The options that only apply when `store_unit = "study"`.
+const STUDY_OPTIONS: [&str; 3] = ["study_idle_ms", "study_max_attempts", "study_retry_base_ms"];
+
+/// Read `store_unit` and its study settings from `dicom_scp` options.
+///
+/// The adapter and config validation both use this, so they always agree on
+/// the mode. A study setting without `store_unit = "study"` is rejected, so
+/// it is never ignored unnoticed.
+pub fn parse_store_unit(options: &HashMap<String, Value>) -> Result<StoreUnit, String> {
+    let unit = match options.get("store_unit") {
+        None => "instance",
+        Some(Value::String(unit)) => unit.as_str(),
+        Some(other) => {
+            return Err(format!(
+                "store_unit must be \"instance\" or \"study\", got {}",
+                other
+            ))
+        }
+    };
+    match unit {
+        "instance" => {
+            if let Some(option) = STUDY_OPTIONS.iter().find(|o| options.contains_key(**o)) {
+                return Err(format!(
+                    "{} applies only with store_unit = \"study\"",
+                    option
+                ));
+            }
+            Ok(StoreUnit::Instance)
+        }
+        "study" => {
+            let defaults = StudyCollectionSettings::default();
+            let idle_ms = positive_option(options, "study_idle_ms")?;
+            let max_attempts = positive_option(options, "study_max_attempts")?
+                .map(|attempts| {
+                    u32::try_from(attempts)
+                        .map_err(|_| format!("study_max_attempts is too large, got {}", attempts))
+                })
+                .transpose()?;
+            let retry_base_ms = positive_option(options, "study_retry_base_ms")?;
+            Ok(StoreUnit::Study(StudyCollectionSettings {
+                idle: idle_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(defaults.idle),
+                max_attempts: max_attempts.unwrap_or(defaults.max_attempts),
+                retry_base: retry_base_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(defaults.retry_base),
+            }))
+        }
+        other => Err(format!(
+            "store_unit must be \"instance\" or \"study\", got \"{}\"",
+            other
+        )),
+    }
+}
+
+/// A whole number greater than 0 under `name`, if the option is set.
+fn positive_option(options: &HashMap<String, Value>, name: &str) -> Result<Option<u64>, String> {
+    match options.get(name) {
+        None => Ok(None),
+        Some(value) => match value.as_u64() {
+            Some(n) if n > 0 => Ok(Some(n)),
+            _ => Err(format!(
+                "{} must be a whole number greater than 0, got {}",
+                name, value
+            )),
+        },
+    }
+}
+
 impl DicomScpEndpoint {
     /// Get the local AET from options or struct, with default fallback
     fn get_local_aet(&self, options: &HashMap<String, Value>) -> String {
@@ -178,6 +284,20 @@ impl ServiceType for DicomScpEndpoint {
                 reason:
                     "At least one DIMSE operation must be enabled (echo, find, move, get, or store)"
                         .to_string(),
+            });
+        }
+
+        let store_unit =
+            parse_store_unit(options).map_err(|reason| ConfigError::InvalidEndpoint {
+                name: "dicom_scp".to_string(),
+                reason,
+            })?;
+        // Study collection only ever sees C-STORE instances. Without
+        // enable_store the setting would do nothing, so it is a mistake.
+        if matches!(store_unit, StoreUnit::Study(_)) && !enable_store {
+            return Err(ConfigError::InvalidEndpoint {
+                name: "dicom_scp".to_string(),
+                reason: "store_unit = \"study\" requires enable_store = true".to_string(),
             });
         }
 
@@ -477,5 +597,97 @@ mod tests {
 
         let options = HashMap::new();
         assert_eq!(scp.get_port(&options), 11112);
+    }
+
+    fn store_scp() -> DicomScpEndpoint {
+        DicomScpEndpoint {
+            local_aet: Some("TEST_SCP".to_string()),
+            bind_addr: Some("127.0.0.1".to_string()),
+            port: Some(11112),
+            enable_echo: None,
+            enable_find: None,
+            enable_move: None,
+            enable_get: None,
+            enable_store: None,
+            storage_dir: None,
+        }
+    }
+
+    fn options(value: Value) -> HashMap<String, Value> {
+        serde_json::from_value(value).expect("options map")
+    }
+
+    #[test]
+    fn store_unit_defaults_to_instance() {
+        assert_eq!(parse_store_unit(&HashMap::new()), Ok(StoreUnit::Instance));
+        assert_eq!(
+            parse_store_unit(&options(serde_json::json!({"store_unit": "instance"}))),
+            Ok(StoreUnit::Instance)
+        );
+    }
+
+    #[test]
+    fn store_unit_study_reads_its_settings_and_defaults() {
+        assert_eq!(
+            parse_store_unit(&options(serde_json::json!({"store_unit": "study"}))),
+            Ok(StoreUnit::Study(StudyCollectionSettings::default()))
+        );
+        assert_eq!(
+            parse_store_unit(&options(serde_json::json!({
+                "store_unit": "study",
+                "study_idle_ms": 500,
+                "study_max_attempts": 2,
+                "study_retry_base_ms": 10,
+            }))),
+            Ok(StoreUnit::Study(StudyCollectionSettings {
+                idle: std::time::Duration::from_millis(500),
+                max_attempts: 2,
+                retry_base: std::time::Duration::from_millis(10),
+            }))
+        );
+    }
+
+    #[test]
+    fn store_unit_rejects_bad_values() {
+        for (bad, named) in [
+            (serde_json::json!({"store_unit": "series"}), "store_unit"),
+            (serde_json::json!({"store_unit": true}), "store_unit"),
+            (
+                serde_json::json!({"store_unit": "study", "study_idle_ms": 0}),
+                "study_idle_ms",
+            ),
+            (
+                serde_json::json!({"store_unit": "study", "study_max_attempts": -1}),
+                "study_max_attempts",
+            ),
+            (
+                serde_json::json!({"store_unit": "study", "study_retry_base_ms": "1s"}),
+                "study_retry_base_ms",
+            ),
+            (serde_json::json!({"study_idle_ms": 500}), "study_idle_ms"),
+        ] {
+            let error = parse_store_unit(&options(bad.clone())).expect_err("rejected");
+            assert!(error.contains(named), "{}: {}", bad, error);
+        }
+    }
+
+    #[test]
+    fn study_mode_requires_enable_store() {
+        let scp = store_scp();
+        let error = scp
+            .validate(&options(serde_json::json!({"store_unit": "study"})))
+            .expect_err("study mode without enable_store");
+        assert!(
+            format!("{:?}", error).contains("enable_store"),
+            "{:?}",
+            error
+        );
+
+        assert!(scp
+            .validate(&options(serde_json::json!({
+                "store_unit": "study",
+                "enable_store": true,
+            })))
+            .is_ok());
     }
 }
