@@ -29,6 +29,7 @@ async fn router_builds_and_skips_conflicting_pipeline() {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
     cfg.endpoints.insert(
@@ -39,6 +40,7 @@ async fn router_builds_and_skips_conflicting_pipeline() {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 

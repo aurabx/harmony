@@ -1,3 +1,4 @@
+use super::body_limit::BodyReadError;
 use super::HttpAdapter;
 use crate::config::config::Config;
 use crate::models::mesh::registry::{MeshContext, MeshRegistry};
@@ -455,16 +456,10 @@ async fn handle_request_with_mesh(
     let mut ctx = HttpAdapter::http_request_to_protocol_ctx(
         req,
         endpoint.options.as_ref().unwrap_or(&HashMap::new()),
+        endpoint.effective_max_body_size(config.proxy.content_limits.max_body_size),
     )
     .await
-    .map_err(|err| {
-        tracing::error!(
-            "Request for pipeline '{}' rejected: could not read the HTTP request: {}",
-            pipeline_name,
-            err
-        );
-        StatusCode::BAD_REQUEST
-    })?;
+    .map_err(|err| body_read_status(&err, &pipeline_name))?;
 
     // 1b. Attach mesh context if present
     if let Some(ref mesh_ctx) = mesh_context {
@@ -509,6 +504,29 @@ async fn handle_request_with_mesh(
     Ok(response)
 }
 
+/// Status for a request whose body could not be read: 413 when it is over the
+/// limit, 400 when the transport failed.
+fn body_read_status(err: &BodyReadError, pipeline_name: &str) -> StatusCode {
+    match err {
+        BodyReadError::TooLarge { .. } => {
+            tracing::warn!(
+                "Request for pipeline '{}' rejected with 413: {}",
+                pipeline_name,
+                err
+            );
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        BodyReadError::Read(_) => {
+            tracing::error!(
+                "Request for pipeline '{}' rejected: could not read the HTTP request: {}",
+                pipeline_name,
+                err
+            );
+            StatusCode::BAD_REQUEST
+        }
+    }
+}
+
 /// Handle HTTP streaming request using PipelineExecutor::execute_streaming
 ///
 /// When `mesh_context` is Some, the request came through mesh routing and
@@ -543,16 +561,10 @@ async fn handle_streaming_request(
     let mut ctx = HttpAdapter::http_request_to_protocol_ctx(
         req,
         endpoint.options.as_ref().unwrap_or(&HashMap::new()),
+        endpoint.effective_max_body_size(config.proxy.content_limits.max_body_size),
     )
     .await
-    .map_err(|err| {
-        tracing::error!(
-            "Streaming request for pipeline '{}' rejected: could not read the HTTP request: {}",
-            pipeline_name,
-            err
-        );
-        StatusCode::BAD_REQUEST
-    })?;
+    .map_err(|err| body_read_status(&err, &pipeline_name))?;
 
     // 1b. Attach mesh context if present
     if let Some(ref mesh_ctx) = mesh_context {

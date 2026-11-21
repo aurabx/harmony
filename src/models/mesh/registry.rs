@@ -397,6 +397,7 @@ mod tests {
                 peer_ref: None,
                 connection: None,
                 authentication: None,
+                max_body_size: None,
             },
         );
 

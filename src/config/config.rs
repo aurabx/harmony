@@ -165,6 +165,7 @@ impl Config {
                     peer_ref: None,
                     connection: None,
                     authentication: None,
+                    max_body_size: None,
                     options: Some({
                         let mut options = HashMap::new();
                         options.insert(
@@ -957,6 +958,19 @@ impl Config {
                     });
                 }
                 _ => {}
+            }
+
+            if let Some(limit) = endpoint.max_body_size {
+                if limit < crate::config::proxy_config::MIN_MAX_BODY_SIZE {
+                    return Err(ConfigError::InvalidEndpoint {
+                        name: name.clone(),
+                        reason: format!(
+                            "max_body_size must be at least {} bytes, got {}",
+                            crate::config::proxy_config::MIN_MAX_BODY_SIZE,
+                            limit
+                        ),
+                    });
+                }
             }
 
             let service =
