@@ -1439,6 +1439,45 @@ mod tests {
         );
     }
 
+    /// The study folder reaches the backend through the generic in-process
+    /// copy, with no code for it in the executor.
+    #[tokio::test]
+    async fn test_local_study_reaches_the_backend() {
+        use crate::models::envelope::command::{Command, Operation};
+        use crate::models::envelope::envelope::LocalStudyFolder;
+
+        let pipeline = Pipeline {
+            description: "study pipeline".to_string(),
+            middleware: PipelineMiddleware::List(vec![]),
+            ..Default::default()
+        };
+        let body = serde_json::json!({ "store_unit": "study" });
+        let mut envelope = RequestEnvelope::builder()
+            .method("store")
+            .uri("dimse://scp/store")
+            .command(Some(Command::new(Operation::Store)))
+            .original_data(serde_json::to_vec(&body).unwrap())
+            .normalized_data(Some(body))
+            .build()
+            .unwrap();
+        let study = LocalStudyFolder::new(
+            "/var/harmony/claim/instances".into(),
+            "/var/harmony/claim/package".into(),
+        );
+        envelope.in_process.local_study = Some(study.clone());
+
+        let processed = PipelineExecutor::process_incoming_middleware(
+            envelope,
+            "study",
+            &pipeline,
+            &Config::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(processed.in_process.local_study, Some(study));
+    }
+
     #[tokio::test]
     async fn test_middleware_reads_the_local_instance_but_cannot_replace_it() {
         crate::extensions::registry::initialize_builtin_factories_sync();

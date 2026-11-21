@@ -107,6 +107,43 @@ pub struct RequestInProcess {
     /// one. Middleware can read it. The executor gives the backend its own
     /// copy, so middleware cannot replace it.
     pub local_instance: Option<LocalInstanceFile>,
+    /// The local folder of a whole C-STORE study, if the DIMSE adapter
+    /// collected one for a `store_unit = "study"` endpoint. Only the study
+    /// run of the DIMSE adapter sets it.
+    pub local_study: Option<LocalStudyFolder>,
+}
+
+/// A study the DIMSE adapter collected from C-STORE instances, ready for one
+/// pipeline run. The adapter makes one for each claimed study of a
+/// `store_unit = "study"` endpoint.
+///
+/// Only code in this crate can create one, and serde never reads or writes
+/// it (ADR 0001). So no request body can point middleware at a folder on
+/// this host. The paths sit inside the adapter's claim folder for the study.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalStudyFolder {
+    instances: PathBuf,
+    package: PathBuf,
+}
+
+impl LocalStudyFolder {
+    /// Only the DIMSE adapter's study collector calls this, for a claim
+    /// folder it owns. Never build one from a path that came from a request,
+    /// a response or a config value supplied at runtime.
+    pub(crate) fn new(instances: PathBuf, package: PathBuf) -> Self {
+        Self { instances, package }
+    }
+
+    /// The folder that holds the study's Part 10 instances.
+    pub fn instances_dir(&self) -> &Path {
+        &self.instances
+    }
+
+    /// A folder inside the claim where middleware may build a package for
+    /// the study. It survives a failed run, so a retry can reuse the package.
+    pub fn package_dir(&self) -> &Path {
+        &self.package
+    }
 }
 
 /// Details about the backend target that the request will be sent to.
