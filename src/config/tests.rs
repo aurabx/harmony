@@ -284,6 +284,38 @@ fn test_transform_middleware_rejects_missing_spec_file() {
 }
 
 #[test]
+fn test_transform_middleware_rejects_zero_timeout_ms() {
+    let spec = tempfile::NamedTempFile::new().expect("tmp spec");
+    std::fs::write(
+        spec.path(),
+        r#"[{"operation": "shift", "spec": {"a": "b"}}]"#,
+    )
+    .expect("write spec");
+    let toml = config_with_gate_middleware(&format!(
+        r#"
+        [middleware.gate]
+        type = "transform"
+        [middleware.gate.options]
+        spec_path = "{}"
+        timeout_ms = 0
+    "#,
+        spec.path().display()
+    ));
+
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidMiddleware { name, reason }) => {
+            assert_eq!(name, "gate");
+            assert!(
+                reason.contains("timeout_ms"),
+                "unexpected reason: {}",
+                reason
+            );
+        }
+        other => panic!("expected InvalidMiddleware, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
 fn test_jwt_auth_middleware_rejects_missing_key_without_panicking() {
     let toml = config_with_gate_middleware(
         r#"

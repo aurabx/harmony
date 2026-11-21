@@ -2,7 +2,7 @@
 title: Transform Middleware
 description: Reference for middleware that transforms or converts request and response data.
 status: active
-updated: 2026-11-08
+updated: 2026-11-22
 type: Configuration
 related:
   - configuration/middleware.md
@@ -23,6 +23,21 @@ The transform works on JSON bodies only. A response with a text body, such as `t
 
 Client data in `target_details.uri` is safer, but it can still reach any path on the upstream. Harmony treats `uri` as a path on `base_url`, so it adds a leading `/` when one is missing. Harmony fails the request with an error, which the client sees as 502, when the path of `uri` holds a `.` or `..` segment. The check also covers percent-encoded forms such as `%2e%2e`, forms the URL parser would turn into a dot segment, and forms some upstreams resolve, such as `..%2f` and `..;/`. It does not limit the other paths on that host, so check client values in your own spec or with `path_filter`.
 
+**Time limit and concurrency.** This applies to `transform` and `metadata_transform`. Each transform runs on a background thread, so a slow spec cannot stall other requests. Two limits apply:
+
+- `timeout_ms` (integer, optional, default `10000`): the time limit for one transform, in milliseconds. It includes any wait for a free slot. It must be an integer from 1 to 300000 (5 minutes), or the config is rejected.
+- The number of transforms running at once is capped at the number of CPUs, across all transform middleware in the process. Up to four requests per slot may wait for one. A request that finds the queue full is turned away at once. Neither cap is configurable.
+
+A request whose transform runs out of time, or is turned away, always fails, whatever `fail_on_error` says. HTTP clients get 503. DIMSE clients get 0xA701, or 0xA700 for a C-FIND.
+
+A timed-out transform cannot be stopped. It keeps its slot until it finishes, so a burst of slow requests makes later transforms wait and then time out. That is intended: it keeps CPU use bounded instead of letting slow work pile up.
+
+```toml
+[middleware.my_transform.options]
+spec_path = "my_spec.json"
+timeout_ms = 5000
+```
+
 **Cloud Integration**: When configurations are sourced from Runbeam Cloud, transform specifications (JOLT files) are automatically downloaded before the configuration is applied. The gateway:
 - Extracts transform IDs from middleware `spec_path` fields
 - Downloads JOLT specifications from Runbeam Cloud Transform API
@@ -39,7 +54,8 @@ Applies JOLT transformations to request metadata (the HashMap&lt;String, String&
 Config keys:
 - `spec_path` (string, required): Path to JOLT specification file
 - `apply` (string, optional): When to apply - "left", "right", or "both" (default: "left")
-- `fail_on_error` (bool, optional): Whether to fail request on transform errors (default: true)
+- `fail_on_error` (bool, optional): Whether to fail request on transform errors (default: true). A timeout always fails the request.
+- `timeout_ms` (integer, optional): Time limit for one transform in milliseconds (default: 10000). See the time limit section under Transform (JOLT).
 
 Example:
 ```toml
