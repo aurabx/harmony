@@ -407,14 +407,12 @@ spec_path = "path/to/jolt_spec.json"
 apply = "both"  # "left", "right", or "both" (default)
 fail_on_error = true  # true (default) or false
 debug = false  # true or false (default) - enables detailed logging of transform input/output
-timeout_ms = 10000  # optional, default 10000, max 300000 - time limit per transform; a timeout always fails (HTTP 503)
 ```
 
 **Field Descriptions:**
 - `spec_path`: Path to the JOLT specification file (JSON format). Relative paths are resolved from the config directory.
 - `apply`: When to apply the transform - "left" (request to backend), "right" (response from backend), or "both" (default)
 - `fail_on_error`: Whether to fail the request on transformation errors (true) or log and continue (false)
-- `timeout_ms`: Time limit in milliseconds for one transform, including the wait for a free slot. Must be an integer from 1 to 300000. A timeout fails the request (HTTP 503, DIMSE 0xA701) even when `fail_on_error = false`. Transforms run on tokio's blocking pool, capped process-wide at the CPU count minus one (at least one), with up to four waiting requests per slot; a request that finds the queue full fails at once the same way.
 - `debug`: When true, logs the transform input and output at DEBUG level before and after transformation. Useful for debugging transform specs. Default false. Requires `RUST_LOG` to include `debug` or `trace` level for these logs to appear.
 
 ### JOLT Specification Example
