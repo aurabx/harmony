@@ -238,3 +238,33 @@ fn unknown_mesh_auth_option_is_rejected_at_load() {
         other => panic!("expected InvalidMiddleware, got {:?}", other.map(|_| ())),
     }
 }
+
+/// Options from a linked authentication are merged into the mesh_auth
+/// options, so a key mesh_auth does not read fails load, and the error says
+/// where such a key can come from.
+#[test]
+fn unknown_option_from_linked_authentication_is_rejected_at_load() {
+    let toml = mesh_ingress_config("http://127.0.0.1:9").replace(
+        r#"type = "mesh_auth""#,
+        "type = \"mesh_auth\"\n        authentication = \"shared\"",
+    ) + r#"
+        [authentications.shared]
+        id = "shared"
+        method = "jwt"
+        [authentications.shared.options]
+        issuer = "https://auth.example.com/"
+    "#;
+
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidMiddleware { name, reason }) => {
+            assert_eq!(name, "mesh_in_auth");
+            assert!(
+                reason.contains("unknown mesh_auth option(s): issuer")
+                    && reason.contains("linked [authentications] block"),
+                "reason: {}",
+                reason
+            );
+        }
+        other => panic!("expected InvalidMiddleware, got {:?}", other.map(|_| ())),
+    }
+}

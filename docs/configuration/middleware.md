@@ -120,10 +120,18 @@ type = "mesh_auth"
 mesh_name = "my-mesh"
 provider = "local"      # "local" or "runbeam"
 direction = "ingress"   # "ingress" (default) or "egress"
-jwt_secret = "${MESH_JWT_SECRET}"
+jwt_secret = "$MESH_JWT_SECRET"  # $NAME substitution; ${NAME} is not supported
 ```
 
-Supported options: `mesh_name`, `provider`, `direction`, `jwt_secret`, `jwt_key_path`, `mesh_id`, `jwks_url` and `destination_url`. When an option is not set, Harmony takes it from the matching `[mesh.<name>]` block. Any other option fails config load.
+Supported options: `mesh_name`, `provider`, `direction`, `jwt_secret`, `jwt_key_path`, `mesh_id`, `jwks_url` and `destination_url`. Each value must be a string. Any other option, or a value of another type, fails config load. Options merged from a linked `authentication` block are checked the same way.
+
+Defaults when an option is not set:
+
+- `mesh_name`: inferred when exactly one mesh is enabled. Otherwise it is required.
+- `provider`, `jwt_secret`, `mesh_id`, `jwks_url`: taken from the `[mesh.<mesh_name>]` block. `provider` falls back to `local` when no block matches.
+- `jwt_key_path`: taken from the mesh block's `jwt_private_key_path` for egress, or `jwt_public_key_path` for ingress.
+- `direction`: `ingress`.
+- `destination_url`: not set.
 
 `mesh_auth` does all its work on the request side. Ingress checks the token before the backend is called, and egress signs the outgoing request. With the split format, list it in `left`. Config load rejects a pipeline that lists `mesh_auth` only in `right`, because it would check no tokens there.
 

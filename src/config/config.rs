@@ -1106,13 +1106,29 @@ impl Config {
     /// request. Its `right()` does nothing. A `mesh_auth` that appears only
     /// in `right` would load and then check no tokens.
     fn validate_mesh_auth_placement(&self) -> Result<(), ConfigError> {
-        for (pipeline_name, pipeline) in &self.pipelines {
-            let PipelineMiddleware::Split { left, right } = &pipeline.middleware else {
+        // Sorted so the same bad config always reports the same pipeline.
+        let mut pipeline_names: Vec<&String> = self.pipelines.keys().collect();
+        pipeline_names.sort();
+
+        for pipeline_name in pipeline_names {
+            let PipelineMiddleware::Split { left, right } =
+                &self.pipelines[pipeline_name].middleware
+            else {
                 continue;
             };
-            let right_only = right
-                .iter()
-                .find(|name| self.is_mesh_auth_reference(name) && !left.contains(name));
+            let mut right_only = None;
+            for name in right.iter().filter(|name| !left.contains(name)) {
+                let is_mesh_auth = self.is_mesh_auth_reference(name).map_err(|reason| {
+                    ConfigError::InvalidPipeline {
+                        name: pipeline_name.clone(),
+                        reason,
+                    }
+                })?;
+                if is_mesh_auth {
+                    right_only = Some(name);
+                    break;
+                }
+            }
             if let Some(name) = right_only {
                 return Err(ConfigError::InvalidPipeline {
                     name: pipeline_name.clone(),
@@ -1131,12 +1147,25 @@ impl Config {
     /// Returns true when a pipeline middleware name builds a `mesh_auth`.
     ///
     /// A name resolves to its `[middleware.<name>]` block when one exists.
-    /// Otherwise it is built as a type, so the bare name `mesh_auth` counts.
-    fn is_mesh_auth_reference(&self, name: &str) -> bool {
-        match self.middleware.get(name) {
-            Some(instance) => instance.middleware_type == "mesh_auth",
-            None => name == "mesh_auth",
-        }
+    /// Otherwise it is built as a type, so a bare `mesh_auth` counts. The
+    /// type is looked up in the extension registry, as request handling does,
+    /// so case differences such as `Mesh_Auth` and any aliases resolve the
+    /// same way here as at runtime.
+    fn is_mesh_auth_reference(&self, name: &str) -> Result<bool, String> {
+        let type_name = self
+            .middleware
+            .get(name)
+            .map(|instance| instance.middleware_type.as_str())
+            .unwrap_or(name);
+
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let registry = crate::extensions::get_registry();
+        let reg = registry
+            .read()
+            .map_err(|e| format!("Failed to acquire read lock on registry: {}", e))?;
+        Ok(reg
+            .find_middleware_factory(type_name)
+            .is_some_and(|factory| factory.type_name().eq_ignore_ascii_case("mesh_auth")))
     }
 
     fn validate_targets(&self) -> Result<(), ConfigError> {
@@ -1684,27 +1713,66 @@ mod tests {
     }
 
     #[test]
+    fn mixed_case_mesh_auth_instance_type_only_in_right_chain_is_rejected() {
+        // The registry looks types up case-insensitively, so "Mesh_Auth"
+        // builds a mesh_auth at runtime and must be caught here too.
+        let mut config = config_with_pipeline(split(&[], &["mesh_in"]));
+        config
+            .middleware
+            .get_mut("mesh_in")
+            .unwrap()
+            .middleware_type = "Mesh_Auth".to_string();
+        assert_rejects_right_only(&config, "mesh_in");
+    }
+
+    #[test]
+    fn mixed_case_bare_mesh_auth_only_in_right_chain_is_rejected() {
+        let config = config_with_pipeline(split(&[], &["MESH_AUTH"]));
+        assert_rejects_right_only(&config, "MESH_AUTH");
+    }
+
+    #[test]
+    fn mesh_auth_placement_reports_first_pipeline_by_name() {
+        let mut config = config_with_pipeline(split(&[], &["mesh_in"]));
+        let mut later = config.pipelines["api"].clone();
+        later.middleware = split(&[], &["mesh_in"]);
+        config.pipelines.insert("zz_later".to_string(), later);
+        // "api" sorts before "zz_later", so it is always the one reported.
+        for _ in 0..5 {
+            assert_rejects_right_only(&config, "mesh_in");
+        }
+    }
+
+    #[test]
     fn mesh_auth_in_both_chains_is_accepted() {
         let config = config_with_pipeline(split(&["mesh_in"], &["logger", "mesh_in"]));
-        assert!(config.validate_mesh_auth_placement().is_ok());
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
     }
 
     #[test]
     fn mesh_auth_only_in_left_chain_is_accepted() {
         let config = config_with_pipeline(split(&["mesh_in"], &["logger"]));
-        assert!(config.validate_mesh_auth_placement().is_ok());
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
     }
 
     #[test]
     fn mesh_auth_in_list_format_is_accepted() {
         let config = config_with_pipeline(PipelineMiddleware::List(vec!["mesh_in".to_string()]));
-        assert!(config.validate_mesh_auth_placement().is_ok());
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
     }
 
     #[test]
     fn other_middleware_only_in_right_chain_is_accepted() {
         let config = config_with_pipeline(split(&[], &["logger"]));
-        assert!(config.validate_mesh_auth_placement().is_ok());
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
     }
 
     #[test]
@@ -1719,6 +1787,8 @@ mod tests {
                 options: HashMap::new(),
             },
         );
-        assert!(config.validate_mesh_auth_placement().is_ok());
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
     }
 }

@@ -735,15 +735,31 @@ fn reject_unknown_options(
         .map(String::as_str)
         .filter(|k| !KNOWN_OPTIONS.contains(k) && !INJECTED_OPTIONS.contains(k))
         .collect();
-    if unknown.is_empty() {
-        return Ok(());
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(format!(
+            "unknown mesh_auth option(s): {}. Supported options: {}. \
+             Options from a linked [authentications] block are merged in and checked too",
+            unknown.join(", "),
+            KNOWN_OPTIONS.join(", ")
+        ));
     }
-    unknown.sort_unstable();
-    Err(format!(
-        "unknown mesh_auth option(s): {}. Supported options: {}",
-        unknown.join(", "),
-        KNOWN_OPTIONS.join(", ")
-    ))
+
+    // Every known option is a string. A value of another type would be read
+    // as missing and fall back to a default, such as direction = "ingress".
+    let mut not_strings: Vec<&str> = KNOWN_OPTIONS
+        .iter()
+        .copied()
+        .filter(|k| options.get(*k).is_some_and(|v| !v.is_string()))
+        .collect();
+    if !not_strings.is_empty() {
+        not_strings.sort_unstable();
+        return Err(format!(
+            "mesh_auth option(s) must be strings: {}",
+            not_strings.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// Parse MeshAuth configuration from middleware options
@@ -1551,6 +1567,20 @@ mod tests {
         let err = parse_config(&options).unwrap_err();
         assert!(
             err.contains("unknown mesh_auth option(s): audience, jwks_ulr"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_parse_config_rejects_non_string_known_option() {
+        let mut options = valid_ingress_options();
+        options.insert("direction".to_string(), serde_json::json!(true));
+        options.insert("jwks_url".to_string(), serde_json::json!(123));
+
+        let err = parse_config(&options).unwrap_err();
+        assert!(
+            err.contains("mesh_auth option(s) must be strings: direction, jwks_url"),
             "unexpected error: {}",
             err
         );
