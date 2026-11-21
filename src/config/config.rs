@@ -29,6 +29,20 @@ use std::path::Path;
 
 static DEFAULT_OPTIONS: Lazy<HashMap<String, serde_json::Value>> = Lazy::new(HashMap::new);
 
+/// Canonical registry type names of middleware that enforces a check in
+/// `left()` and does nothing in `right()`. Aliases such as `jwt_auth`
+/// resolve to these names through the extension registry.
+///
+/// Add a type here when its `right()` is a pure passthrough and placing it
+/// only in the response chain would silently turn off a security control.
+const REQUEST_ONLY_MIDDLEWARE_TYPES: &[&str] = &[
+    "jwtauth",
+    "basic_auth",
+    "mesh_auth",
+    "path_filter",
+    "policies",
+];
+
 /// Policy definition at top level
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct PolicyDefinition {
@@ -1096,16 +1110,17 @@ impl Config {
                 }
             })?;
         }
-        self.validate_mesh_auth_placement()
+        self.validate_request_only_middleware_placement()
     }
 
-    /// Rejects split pipelines that list `mesh_auth` only in the `right` chain.
+    /// Rejects split pipelines that list a request-only middleware only in
+    /// the `right` chain.
     ///
-    /// `mesh_auth` does all its work on the request side: ingress checks the
-    /// JWT before the backend is called, and egress signs the outgoing
-    /// request. Its `right()` does nothing. A `mesh_auth` that appears only
-    /// in `right` would load and then check no tokens.
-    fn validate_mesh_auth_placement(&self) -> Result<(), ConfigError> {
+    /// Each type in [`REQUEST_ONLY_MIDDLEWARE_TYPES`] enforces something in
+    /// `left()` and does nothing in `right()`. Listed only in `right`, it
+    /// would load and then enforce nothing: no authentication, path filter,
+    /// policy or mesh token check.
+    fn validate_request_only_middleware_placement(&self) -> Result<(), ConfigError> {
         // Sorted so the same bad config always reports the same pipeline.
         let mut pipeline_names: Vec<&String> = self.pipelines.keys().collect();
         pipeline_names.sort();
@@ -1116,42 +1131,47 @@ impl Config {
             else {
                 continue;
             };
-            let mut right_only = None;
             for name in right.iter().filter(|name| !left.contains(name)) {
-                let is_mesh_auth = self.is_mesh_auth_reference(name).map_err(|reason| {
+                let resolved = self.resolve_middleware_type(name).map_err(|reason| {
                     ConfigError::InvalidPipeline {
                         name: pipeline_name.clone(),
                         reason,
                     }
                 })?;
-                if is_mesh_auth {
-                    right_only = Some(name);
-                    break;
+                let Some(type_name) = resolved else {
+                    continue;
+                };
+                if REQUEST_ONLY_MIDDLEWARE_TYPES
+                    .iter()
+                    .any(|request_only| type_name.eq_ignore_ascii_case(request_only))
+                {
+                    return Err(ConfigError::InvalidPipeline {
+                        name: pipeline_name.clone(),
+                        reason: format!(
+                            "middleware '{}' (type '{}') works only on requests and is listed \
+                             only in the right (response) chain, where it has no effect. List \
+                             it in the left chain so it runs before the backend is called",
+                            name, type_name
+                        ),
+                    });
                 }
-            }
-            if let Some(name) = right_only {
-                return Err(ConfigError::InvalidPipeline {
-                    name: pipeline_name.clone(),
-                    reason: format!(
-                        "middleware '{}' is mesh_auth and is listed only in the right (response) \
-                         chain, where it has no effect. List it in the left chain so tokens are \
-                         checked or attached before the backend is called",
-                        name
-                    ),
-                });
             }
         }
         Ok(())
     }
 
-    /// Returns true when a pipeline middleware name builds a `mesh_auth`.
+    /// Returns the canonical type of the middleware a pipeline name builds.
     ///
     /// A name resolves to its `[middleware.<name>]` block when one exists.
-    /// Otherwise it is built as a type, so a bare `mesh_auth` counts. The
+    /// Otherwise it is built as a type, so a bare `path_filter` counts. The
     /// type is looked up in the extension registry, as request handling does,
-    /// so case differences such as `Mesh_Auth` and any aliases resolve the
-    /// same way here as at runtime.
-    fn is_mesh_auth_reference(&self, name: &str) -> Result<bool, String> {
+    /// so case differences such as `Mesh_Auth` and aliases such as
+    /// `jwt_auth` resolve the same way here as at runtime. Returns `None`
+    /// when no middleware factory matches. Such a name is skipped here. It
+    /// fails at request time with "Unknown middleware type". An extension
+    /// `AuthProvider`, which request handling falls back to, also returns
+    /// `None` and so is not checked.
+    fn resolve_middleware_type(&self, name: &str) -> Result<Option<String>, String> {
         let type_name = self
             .middleware
             .get(name)
@@ -1165,7 +1185,7 @@ impl Config {
             .map_err(|e| format!("Failed to acquire read lock on registry: {}", e))?;
         Ok(reg
             .find_middleware_factory(type_name)
-            .is_some_and(|factory| factory.type_name().eq_ignore_ascii_case("mesh_auth")))
+            .map(|factory| factory.type_name().to_string()))
     }
 
     fn validate_targets(&self) -> Result<(), ConfigError> {
@@ -1686,7 +1706,7 @@ mod tests {
     }
 
     fn assert_rejects_right_only(config: &Config, middleware_name: &str) {
-        match config.validate_mesh_auth_placement() {
+        match config.validate_request_only_middleware_placement() {
             Err(ConfigError::InvalidPipeline { name, reason }) => {
                 assert_eq!(name, "api");
                 assert!(
@@ -1747,7 +1767,7 @@ mod tests {
     fn mesh_auth_in_both_chains_is_accepted() {
         let config = config_with_pipeline(split(&["mesh_in"], &["logger", "mesh_in"]));
         config
-            .validate_mesh_auth_placement()
+            .validate_request_only_middleware_placement()
             .expect("placement should be accepted");
     }
 
@@ -1755,7 +1775,7 @@ mod tests {
     fn mesh_auth_only_in_left_chain_is_accepted() {
         let config = config_with_pipeline(split(&["mesh_in"], &["logger"]));
         config
-            .validate_mesh_auth_placement()
+            .validate_request_only_middleware_placement()
             .expect("placement should be accepted");
     }
 
@@ -1763,7 +1783,7 @@ mod tests {
     fn mesh_auth_in_list_format_is_accepted() {
         let config = config_with_pipeline(PipelineMiddleware::List(vec!["mesh_in".to_string()]));
         config
-            .validate_mesh_auth_placement()
+            .validate_request_only_middleware_placement()
             .expect("placement should be accepted");
     }
 
@@ -1771,7 +1791,7 @@ mod tests {
     fn other_middleware_only_in_right_chain_is_accepted() {
         let config = config_with_pipeline(split(&[], &["logger"]));
         config
-            .validate_mesh_auth_placement()
+            .validate_request_only_middleware_placement()
             .expect("placement should be accepted");
     }
 
@@ -1788,7 +1808,110 @@ mod tests {
             },
         );
         config
-            .validate_mesh_auth_placement()
+            .validate_request_only_middleware_placement()
             .expect("placement should be accepted");
+    }
+
+    fn with_instance(mut config: Config, name: &str, middleware_type: &str) -> Config {
+        config.middleware.insert(
+            name.to_string(),
+            MiddlewareInstance {
+                middleware_type: middleware_type.to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config
+    }
+
+    fn assert_rejects_right_only_with_type(
+        config: &Config,
+        middleware_name: &str,
+        type_name: &str,
+    ) {
+        assert_rejects_right_only(config, middleware_name);
+        let Err(ConfigError::InvalidPipeline { reason, .. }) =
+            config.validate_request_only_middleware_placement()
+        else {
+            unreachable!("assert_rejects_right_only checked the error variant");
+        };
+        assert!(
+            reason.contains(&format!("type '{}'", type_name)),
+            "reason should name type '{}': {}",
+            type_name,
+            reason
+        );
+    }
+
+    #[test]
+    fn request_only_instances_only_in_right_chain_are_rejected() {
+        // (instance type as written, canonical registry type in the error)
+        let cases = [
+            ("path_filter", "path_filter"),
+            ("policies", "policies"),
+            ("basic_auth", "basic_auth"),
+            ("jwt_auth", "jwtauth"),
+            ("jwtauth", "jwtauth"),
+            ("JWT_Auth", "jwtauth"),
+            ("mesh_auth", "mesh_auth"),
+        ];
+        for (written, canonical) in cases {
+            let config = with_instance(
+                config_with_pipeline(split(&["logger"], &["guard"])),
+                "guard",
+                written,
+            );
+            assert_rejects_right_only_with_type(&config, "guard", canonical);
+        }
+    }
+
+    // In a full load, these bare types fail their own option checks first
+    // (for example a missing `rules`), so this covers the placement check on
+    // its own. tests/request_only_middleware_placement.rs covers full loads.
+    #[test]
+    fn bare_request_only_types_only_in_right_chain_are_rejected() {
+        for (bare, canonical) in [
+            ("path_filter", "path_filter"),
+            ("policies", "policies"),
+            ("basic_auth", "basic_auth"),
+            ("jwt_auth", "jwtauth"),
+        ] {
+            let config = config_with_pipeline(split(&[], &[bare]));
+            assert_rejects_right_only_with_type(&config, bare, canonical);
+        }
+    }
+
+    #[test]
+    fn request_only_middleware_in_both_chains_is_accepted() {
+        let config = with_instance(
+            config_with_pipeline(split(&["guard"], &["logger", "guard"])),
+            "guard",
+            "path_filter",
+        );
+        config
+            .validate_request_only_middleware_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn response_capable_middleware_only_in_right_chain_is_accepted() {
+        for middleware_type in ["transform", "log_dump", "webhook", "dicom_to_dicomweb"] {
+            let config = with_instance(
+                config_with_pipeline(split(&[], &["resp"])),
+                "resp",
+                middleware_type,
+            );
+            config
+                .validate_request_only_middleware_placement()
+                .unwrap_or_else(|e| panic!("{} should be accepted: {:?}", middleware_type, e));
+        }
+    }
+
+    #[test]
+    fn unknown_middleware_type_only_in_right_chain_is_skipped() {
+        let config = config_with_pipeline(split(&[], &["no_such_type"]));
+        config
+            .validate_request_only_middleware_placement()
+            .expect("unknown types are skipped here and fail at request time");
     }
 }

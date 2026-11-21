@@ -28,6 +28,28 @@ RequestEnvelope → Incoming Middleware<RequestEnvelope> → Backend<ResponseEnv
 
 **Key principle**: Middleware is protocol-agnostic. It works with envelopes, not raw protocol data.
 
+### Request-only middleware
+
+Some middleware does all its work on the request side and does nothing on the response side:
+
+- `jwt_auth` (also `jwtauth`)
+- `basic_auth`
+- `mesh_auth`
+- `path_filter`
+- `policies`
+
+With the split format, list these in `left`. Config load rejects a pipeline that lists one of them only in `right`, because there it would enforce nothing. Listing one in both chains is allowed. Types are matched the same way as at runtime, so case differences and aliases count. The check covers built-in middleware only. Middleware from an extension auth provider is not checked.
+
+```toml
+# Rejected: the filter never runs on requests.
+middleware.left = ["transform_request"]
+middleware.right = ["my_path_filter"]
+
+# Accepted.
+middleware.left = ["my_path_filter", "transform_request"]
+middleware.right = []
+```
+
 ## Error Handling
 
 Incoming middleware errors are mapped to HTTP status codes as follows:
@@ -133,7 +155,7 @@ Defaults when an option is not set:
 - `direction`: `ingress`.
 - `destination_url`: not set.
 
-`mesh_auth` does all its work on the request side. Ingress checks the token before the backend is called, and egress signs the outgoing request. With the split format, list it in `left`. Config load rejects a pipeline that lists `mesh_auth` only in `right`, because it would check no tokens there.
+`mesh_auth` does all its work on the request side. Ingress checks the token before the backend is called, and egress signs the outgoing request. With the split format, list it in `left`. See [Request-only middleware](#request-only-middleware).
 
 ## Transform Middleware
 
@@ -212,7 +234,7 @@ rules = [
 
 ### Behavior
 
-- Only applies to incoming requests (left side of middleware chain)
+- Only applies to incoming requests (left side of middleware chain). A pipeline that lists it only in `right` fails config load. See [Request-only middleware](#request-only-middleware).
 - Path matching uses the subpath after the endpoint's `path_prefix`
 - Trailing slashes are normalized (e.g., "/ImagingStudy/" matches "/ImagingStudy")
 - On denial: the middleware returns `PathDenied`; the HTTP adapter maps this to HTTP 404 with an empty body and does not invoke backends
