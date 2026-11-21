@@ -1167,8 +1167,8 @@ impl Config {
     /// type is looked up in the extension registry, as request handling does,
     /// so case differences such as `Mesh_Auth` and aliases such as
     /// `jwt_auth` resolve the same way here as at runtime. Returns `None`
-    /// when no middleware factory matches. Such a name is skipped here. It
-    /// fails at request time with "Unknown middleware type". An extension
+    /// when no middleware factory matches. Such a name is skipped here and
+    /// fails when request handling builds the pipeline. An extension
     /// `AuthProvider`, which request handling falls back to, also returns
     /// `None` and so is not checked.
     fn resolve_middleware_type(&self, name: &str) -> Result<Option<String>, String> {
