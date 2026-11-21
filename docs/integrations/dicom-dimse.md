@@ -2,7 +2,7 @@
 title: DIMSE Integration
 description: How to use DICOM DIMSE SCU and SCP services, including C-ECHO, C-FIND, C-MOVE, and C-GET.
 status: active
-updated: 2026-10-26
+updated: 2026-11-22
 type: Integration
 ---
 
@@ -63,7 +63,7 @@ See [adapters.md](../architecture/adapters.md) for protocol adapter details.
 
 ## Service Configuration
 
-The `dicom` service type supports two distinct usage patterns:
+Two service types cover DIMSE. Use `dicom_scu` for backends and `dicom_scp` for endpoints:
 
 ### Backend Usage (SCU - Service Class User)
 
@@ -71,7 +71,7 @@ When configured as a backend, the DICOM service acts as an SCU performing outbou
 
 ```toml
 [backends.my_pacs]
-service = "dicom"
+service = "dicom_scu"
 
 [backends.my_pacs.options]
 aet = "ORTHANC"
@@ -88,7 +88,7 @@ use_tls = false
 - `C-GET`: Retrieve datasets from the remote node
 - `C-STORE`: Send one instance to the remote node per request
 
-`dicom` is the legacy name of the `dicom_scu` service. See
+`dicom` is a legacy alias of `dicom_scu`. It works on backends only, and the validator rejects it on endpoints. See
 [DICOM, Storage, and Echo Backends](../configuration/backends-dicom-storage.md#dicom-scu-service-class-user) for the options and the
 C-STORE request body.
 
@@ -98,7 +98,7 @@ When configured as an endpoint, the DICOM service accepts DICOM network connecti
 
 ```toml
 [endpoints.dicom_scp]
-service = "dicom"
+service = "dicom_scp"
 
 [endpoints.dicom_scp.options]
 local_aet = "HARMONY_SCP"
@@ -174,7 +174,7 @@ service = "http"
 options = { path_prefix = "/dicom" }
 
 [backends.dicom_pacs]
-service = "dicom"
+service = "dicom_scu"
 
 [backends.dicom_pacs.options]
 aet = "ORTHANC"
