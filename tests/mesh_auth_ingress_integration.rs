@@ -197,3 +197,44 @@ async fn valid_mesh_token_reaches_backend() {
         "backend should be called exactly once for a valid token"
     );
 }
+
+/// An ingress `mesh_auth` listed only in the response chain would check no
+/// tokens, so config load must refuse it.
+#[test]
+fn ingress_mesh_auth_only_in_right_chain_is_rejected_at_load() {
+    let toml = mesh_ingress_config("http://127.0.0.1:9").replace(
+        r#"middleware = ["mesh_in_auth"]"#,
+        r#"middleware = { left = [], right = ["mesh_in_auth"] }"#,
+    );
+    assert!(toml.contains("right = [\"mesh_in_auth\"]"));
+
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidPipeline { name, reason }) => {
+            assert_eq!(name, "mesh_in");
+            assert!(reason.contains("'mesh_in_auth'"), "reason: {}", reason);
+        }
+        other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// `mesh_auth` used to ignore options it did not read, such as `required`.
+#[test]
+fn unknown_mesh_auth_option_is_rejected_at_load() {
+    let toml = mesh_ingress_config("http://127.0.0.1:9").replace(
+        r#"direction = "ingress""#,
+        "direction = \"ingress\"\n        required = true",
+    );
+    assert!(toml.contains("required = true"));
+
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidMiddleware { name, reason }) => {
+            assert_eq!(name, "mesh_in_auth");
+            assert!(
+                reason.contains("unknown mesh_auth option(s): required"),
+                "reason: {}",
+                reason
+            );
+        }
+        other => panic!("expected InvalidMiddleware, got {:?}", other.map(|_| ())),
+    }
+}

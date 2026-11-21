@@ -707,6 +707,45 @@ impl Middleware for MeshAuthMiddleware {
     }
 }
 
+/// Options a `mesh_auth` instance may set in `[middleware.<name>.options]`.
+const KNOWN_OPTIONS: &[&str] = &[
+    "mesh_name",
+    "provider",
+    "direction",
+    "jwt_secret",
+    "jwt_key_path",
+    "mesh_id",
+    "jwks_url",
+    "destination_url",
+];
+
+/// Keys that `resolve_instance_options` injects. They are not user options.
+const INJECTED_OPTIONS: &[&str] = &["__instance_name", "authentication_def"];
+
+/// Rejects options that `mesh_auth` does not read.
+///
+/// An ignored option can hide a typo in a security setting, such as a
+/// misspelled `jwks_url`, or a setting that has no effect, such as
+/// `required`. Failing at config load makes the mistake visible.
+fn reject_unknown_options(
+    options: &std::collections::HashMap<String, JsonValue>,
+) -> Result<(), String> {
+    let mut unknown: Vec<&str> = options
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !KNOWN_OPTIONS.contains(k) && !INJECTED_OPTIONS.contains(k))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    Err(format!(
+        "unknown mesh_auth option(s): {}. Supported options: {}",
+        unknown.join(", "),
+        KNOWN_OPTIONS.join(", ")
+    ))
+}
+
 /// Parse MeshAuth configuration from middleware options
 pub fn parse_config(
     options: &std::collections::HashMap<String, JsonValue>,
@@ -724,6 +763,8 @@ pub fn parse_config_with_context(
     options: &std::collections::HashMap<String, JsonValue>,
     config: Option<&crate::config::config::Config>,
 ) -> Result<MeshAuthConfig, String> {
+    reject_unknown_options(options)?;
+
     // Try to get mesh_name from options first
     let explicit_mesh_name = options
         .get("mesh_name")
@@ -1477,5 +1518,67 @@ mod tests {
         let result = parse_config(&options);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("mesh_name is required"));
+    }
+
+    fn valid_ingress_options() -> HashMap<String, JsonValue> {
+        let mut options = HashMap::new();
+        options.insert("mesh_name".to_string(), serde_json::json!("my-mesh"));
+        options.insert("provider".to_string(), serde_json::json!("local"));
+        options.insert("direction".to_string(), serde_json::json!("ingress"));
+        options.insert("jwt_secret".to_string(), serde_json::json!("secret"));
+        options
+    }
+
+    #[test]
+    fn test_parse_config_rejects_required_option() {
+        let mut options = valid_ingress_options();
+        options.insert("required".to_string(), serde_json::json!(true));
+
+        let err = parse_config(&options).unwrap_err();
+        assert!(
+            err.contains("unknown mesh_auth option(s): required"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_parse_config_lists_every_unknown_option_sorted() {
+        let mut options = valid_ingress_options();
+        options.insert("jwks_ulr".to_string(), serde_json::json!("x"));
+        options.insert("audience".to_string(), serde_json::json!("x"));
+
+        let err = parse_config(&options).unwrap_err();
+        assert!(
+            err.contains("unknown mesh_auth option(s): audience, jwks_ulr"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_parse_config_accepts_injected_options() {
+        let mut options = valid_ingress_options();
+        options.insert("__instance_name".to_string(), serde_json::json!("mesh_in"));
+        options.insert("authentication_def".to_string(), serde_json::json!({}));
+
+        assert!(parse_config(&options).is_ok());
+    }
+
+    #[test]
+    fn test_parse_config_accepts_every_known_option() {
+        let mut options = valid_ingress_options();
+        options.insert("mesh_id".to_string(), serde_json::json!("mesh-1"));
+        options.insert(
+            "jwks_url".to_string(),
+            serde_json::json!("https://example.test/jwks.json"),
+        );
+        options.insert(
+            "destination_url".to_string(),
+            serde_json::json!("https://example.test"),
+        );
+        options.insert("jwt_key_path".to_string(), serde_json::json!("unused.pem"));
+
+        assert!(parse_config(&options).is_ok());
     }
 }

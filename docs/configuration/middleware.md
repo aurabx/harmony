@@ -2,7 +2,7 @@
 title: Middleware
 description: Reference for authentication, transform, path filter, and other built-in middleware.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -108,6 +108,24 @@ Notes:
 - Configuration parsing for this middleware lives within the middleware module itself.
 
 Error handling: Authentication failures (missing/invalid/expired tokens) return HTTP 401 Unauthorized. Internal server errors (key parsing, configuration issues) return HTTP 500 Internal Server Error.
+
+### Mesh Auth
+
+`mesh_auth` checks or attaches the JWT that mesh members use to call each other. Harmony adds it on its own for mesh ingress and egress. See [mesh.md](mesh.md). List it yourself only for a pipeline outside a mesh context.
+
+```toml
+[middleware.mesh_in_auth]
+type = "mesh_auth"
+[middleware.mesh_in_auth.options]
+mesh_name = "my-mesh"
+provider = "local"      # "local" or "runbeam"
+direction = "ingress"   # "ingress" (default) or "egress"
+jwt_secret = "${MESH_JWT_SECRET}"
+```
+
+Supported options: `mesh_name`, `provider`, `direction`, `jwt_secret`, `jwt_key_path`, `mesh_id`, `jwks_url` and `destination_url`. When an option is not set, Harmony takes it from the matching `[mesh.<name>]` block. Any other option fails config load.
+
+`mesh_auth` does all its work on the request side. Ingress checks the token before the backend is called, and egress signs the outgoing request. With the split format, list it in `left`. Config load rejects a pipeline that lists `mesh_auth` only in `right`, because it would check no tokens there.
 
 ## Transform Middleware
 
