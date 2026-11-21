@@ -193,7 +193,8 @@ apply = "left"  # Flatten the incoming C-STORE dataset only
 
 **Response side (`right`):**
 - Flattens each item of a `matches` array, or the whole body if there is no `matches` array.
-- Leaves the response unchanged if it is not DICOM JSON.
+- Leaves the response unchanged if the body is not a JSON object.
+- A JSON object body is always flattened, even if it is not DICOM JSON. Fields whose values are not objects are dropped, so `{"status": "ok"}` becomes `{}`. Use `apply = "left"` when the backend returns plain JSON.
 
 **Flattening rules:**
 - Tag ID maps to a scalar value, or to an array for multi-valued attributes.

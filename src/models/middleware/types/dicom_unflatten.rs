@@ -107,6 +107,12 @@ mod tests {
     }
 
     #[test]
+    fn parse_config_rejects_apply_right_in_any_case() {
+        let err = parse_config(&opts(&[("apply", json!("RIGHT"))])).unwrap_err();
+        assert!(err.contains("only acts on requests"), "{err}");
+    }
+
+    #[test]
     fn parse_config_rejects_unknown_option() {
         let err = parse_config(&opts(&[("mode", json!("x"))])).unwrap_err();
         assert!(

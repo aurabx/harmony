@@ -1,3 +1,4 @@
+use crate::config::resolution::escape_control_chars;
 use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope};
 use crate::models::middleware::middleware::Middleware;
 use crate::utils::Error;
@@ -30,14 +31,16 @@ impl ApplySide {
     }
 }
 
-/// Keys that option resolution adds to every instance's options.
+/// The key `resolve_instance_options` adds to every instance's options.
 ///
-/// `resolve_instance_options` injects `__instance_name` and, when the instance
-/// names an authentication, `authentication_def`. They are not user options,
-/// so the unknown-option check must let them through.
-fn is_injected_option(key: &str) -> bool {
-    key.starts_with("__") || key == "authentication_def"
-}
+/// It is not a user option, so the unknown-option check lets it through.
+/// Only this exact key is allowed, so a typo such as `__apply` is still
+/// reported.
+const INSTANCE_NAME_OPTION: &str = "__instance_name";
+
+/// The key `resolve_instance_options` adds when an instance names an
+/// `authentication`. Its presence means the auth options were merged in too.
+const AUTHENTICATION_DEF_OPTION: &str = "authentication_def";
 
 /// Parses the options shared by `dicom_flatten` and `dicom_unflatten`.
 ///
@@ -49,10 +52,20 @@ pub(crate) fn parse_apply_option(
     middleware_type: &str,
     options: &std::collections::HashMap<String, Value>,
 ) -> Result<ApplySide, String> {
+    // Checked first: the merged auth options would otherwise show up as a
+    // confusing list of unknown keys, and an auth key named `apply` would
+    // replace the instance's own value.
+    if options.contains_key(AUTHENTICATION_DEF_OPTION) {
+        return Err(format!(
+            "{} does not accept 'authentication'; remove it from the middleware block",
+            middleware_type
+        ));
+    }
+
     let mut unknown: Vec<&str> = options
         .keys()
         .map(String::as_str)
-        .filter(|k| *k != "apply" && !is_injected_option(k))
+        .filter(|k| *k != "apply" && *k != INSTANCE_NAME_OPTION)
         .collect();
     if !unknown.is_empty() {
         unknown.sort_unstable();
@@ -61,7 +74,7 @@ pub(crate) fn parse_apply_option(
             middleware_type,
             unknown
                 .iter()
-                .map(|k| format!("'{}'", k))
+                .map(|k| format!("'{}'", escape_control_chars(k)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -72,8 +85,9 @@ pub(crate) fn parse_apply_option(
     };
     let side = value.as_str().ok_or_else(|| {
         format!(
-            "{} option 'apply' must be a string (\"left\", \"right\" or \"both\"), got {}",
-            middleware_type, value
+            "{} option 'apply' must be a string (\"left\", \"right\" or \"both\"), got a {}",
+            middleware_type,
+            json_type_name(value)
         )
     })?;
     match side.to_ascii_lowercase().as_str() {
@@ -82,9 +96,34 @@ pub(crate) fn parse_apply_option(
         "both" => Ok(ApplySide::Both),
         _ => Err(format!(
             "{} option 'apply' must be \"left\", \"right\" or \"both\", got \"{}\"",
-            middleware_type, side
+            middleware_type,
+            escape_control_chars(side)
         )),
     }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Splits an 8-digit hex tag key (`GGGGEEEE`) into group and element.
+///
+/// Returns `None` for any other key, so callers never slice a key that is
+/// too short or not ASCII. Body keys come from clients and backends.
+fn parse_tag_key(tag_hex: &str) -> Option<(u16, u16)> {
+    if tag_hex.len() != 8 || !tag_hex.is_ascii() {
+        return None;
+    }
+    let group = u16::from_str_radix(&tag_hex[0..4], 16).ok()?;
+    let element = u16::from_str_radix(&tag_hex[4..8], 16).ok()?;
+    Some((group, element))
 }
 
 /// Configuration for DICOM flatten middleware
@@ -231,13 +270,10 @@ impl Middleware for DicomFlattenMiddleware {
 /// Infer VR from StandardDataDictionary, with fallback to stored metadata or "UN"
 fn get_vr_for_tag(tag_hex: &str, vr_map: Option<&BTreeMap<String, String>>) -> String {
     // First try to look up in the standard dictionary
-    if let Ok(group) = u16::from_str_radix(&tag_hex[0..4], 16) {
-        if let Ok(element) = u16::from_str_radix(&tag_hex[4..8], 16) {
-            let tag = Tag(group, element);
-            if let Some(entry) = StandardDataDictionary.by_tag(tag) {
-                if let VirtualVr::Exact(vr) = entry.vr {
-                    return format!("{:?}", vr);
-                }
+    if let Some((group, element)) = parse_tag_key(tag_hex) {
+        if let Some(entry) = StandardDataDictionary.by_tag(Tag(group, element)) {
+            if let VirtualVr::Exact(vr) = entry.vr {
+                return format!("{:?}", vr);
             }
         }
     }
@@ -272,11 +308,8 @@ fn flatten_dicom_json(data: &Value) -> Result<Value, String> {
                 .to_string();
 
             // Only store non-standard VRs that won't be found in the dictionary
-            let is_private_tag = if let Ok(group) = u16::from_str_radix(&tag[0..4], 16) {
-                group % 2 == 1 // Odd group numbers are private
-            } else {
-                false
-            };
+            // Odd group numbers are private
+            let is_private_tag = parse_tag_key(tag).is_some_and(|(group, _)| group % 2 == 1);
 
             if is_private_tag || !can_lookup_in_dict(tag) {
                 vr_map.insert(tag.clone(), vr.clone());
@@ -336,18 +369,9 @@ fn flatten_dicom_json(data: &Value) -> Result<Value, String> {
 
 /// Check if a tag can be looked up in the standard dictionary
 fn can_lookup_in_dict(tag_hex: &str) -> bool {
-    if tag_hex.len() != 8 {
-        return false;
-    }
-    if let (Ok(group), Ok(element)) = (
-        u16::from_str_radix(&tag_hex[0..4], 16),
-        u16::from_str_radix(&tag_hex[4..8], 16),
-    ) {
-        let tag = Tag(group, element);
-        StandardDataDictionary.by_tag(tag).is_some()
-    } else {
-        false
-    }
+    parse_tag_key(tag_hex).is_some_and(|(group, element)| {
+        StandardDataDictionary.by_tag(Tag(group, element)).is_some()
+    })
 }
 
 /// Unflattens DICOM JSON from flat key-value pairs back to standard format
@@ -557,6 +581,51 @@ mod tests {
     fn parse_config_rejects_unknown_option() {
         let err = parse_config(&opts(&[("aply", json!("left"))])).unwrap_err();
         assert!(err.contains("'aply'"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_rejects_authentication() {
+        let err = parse_config(&opts(&[
+            ("authentication_def", json!({ "type": "basic" })),
+            ("apply", json!("bogus")),
+            ("username", json!("u")),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("does not accept 'authentication'"), "{err}");
+        assert!(!err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_rejects_double_underscore_typo() {
+        let err = parse_config(&opts(&[("__apply", json!("left"))])).unwrap_err();
+        assert!(err.contains("'__apply'"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_escapes_control_characters_in_errors() {
+        let err = parse_config(&opts(&[("apply", json!("left\nFAKE LOG LINE"))])).unwrap_err();
+        assert!(!err.contains('\n'), "{err}");
+        let err = parse_config(&opts(&[("bad\nkey", json!(1))])).unwrap_err();
+        assert!(!err.contains('\n'), "{err}");
+    }
+
+    #[test]
+    fn flatten_ignores_short_and_non_ascii_keys_without_panicking() {
+        let input = json!({
+            "id": { "a": 1 },
+            "\u{e9}a00": { "vr": "LO", "Value": ["x"] },
+            "00100020": { "vr": "LO", "Value": ["PID1"] }
+        });
+        let flat = flatten_dicom_json(&input).expect("flatten failed");
+        assert_eq!(flat.get("00100020"), Some(&json!("PID1")));
+    }
+
+    #[test]
+    fn unflatten_handles_short_and_non_ascii_keys_without_panicking() {
+        let input = json!({ "abc": 1, "0010": 2, "\u{e9}a000000": 3 });
+        let out = unflatten_dicom_json(&input).expect("unflatten failed");
+        assert_eq!(out["abc"]["vr"], json!("UN"));
+        assert_eq!(out["0010"]["vr"], json!("UN"));
     }
 
     #[test]
