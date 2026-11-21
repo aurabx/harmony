@@ -102,8 +102,7 @@ impl TransformSlots {
     }
 
     /// The slots shared by every engine in the process. The running cap is
-    /// the number of CPUs, so transforms alone cannot oversubscribe the
-    /// machine.
+    /// one less than the number of CPUs (see [`running_slots_for`]).
     fn shared() -> Arc<Self> {
         static SLOTS: OnceLock<Arc<TransformSlots>> = OnceLock::new();
         SLOTS
@@ -118,7 +117,7 @@ impl TransformSlots {
                         1
                     }
                 };
-                TransformSlots::new(count)
+                TransformSlots::new(running_slots_for(count))
             })
             .clone()
     }
@@ -155,6 +154,13 @@ impl TransformSlots {
     pub fn available(&self) -> usize {
         self.running.available_permits()
     }
+}
+
+/// The running cap for a machine with `cpus` CPUs: one less than the CPU
+/// count, and at least one. The spare core keeps unrelated routes and the
+/// management API responsive while every transform slot is busy.
+fn running_slots_for(cpus: usize) -> usize {
+    cpus.saturating_sub(1).max(1)
 }
 
 /// Counts one waiting request, and stops counting it when dropped. The drop
@@ -670,6 +676,14 @@ mod tests {
             assert!(matches!(result, Err(TransformError::Timeout(_))));
         }
         assert_eq!(slots.waiting(), 0);
+    }
+
+    #[test]
+    fn test_running_slots_leave_one_cpu_spare() {
+        assert_eq!(running_slots_for(0), 1);
+        assert_eq!(running_slots_for(1), 1);
+        assert_eq!(running_slots_for(2), 1);
+        assert_eq!(running_slots_for(8), 7);
     }
 
     #[test]

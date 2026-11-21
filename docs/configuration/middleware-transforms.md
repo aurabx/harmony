@@ -26,7 +26,7 @@ Client data in `target_details.uri` is safer, but it can still reach any path on
 **Time limit and concurrency.** This applies to `transform` and `metadata_transform`. Each transform runs on a background thread, so a slow spec cannot stall other requests. Two limits apply:
 
 - `timeout_ms` (integer, optional, default `10000`): the time limit for one transform, in milliseconds. It includes any wait for a free slot. It must be an integer from 1 to 300000 (5 minutes), or the config is rejected.
-- The number of transforms running at once is capped at the number of CPUs, across all transform middleware in the process. Up to four requests per slot may wait for one. A request that finds the queue full is turned away at once. Neither cap is configurable.
+- The number of transforms running at once is capped at one less than the number of CPUs, and at least one, across all transform middleware in the process. The spare core keeps other routes and the management API responsive while every slot is busy. Up to four requests per slot may wait for one. A request that finds the queue full is turned away at once. Neither cap is configurable.
 
 A request whose transform runs out of time, or is turned away, always fails, whatever `fail_on_error` says. HTTP clients get 503. DIMSE clients get 0xA701, or 0xA700 for a C-FIND.
 
