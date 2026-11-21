@@ -14,7 +14,7 @@ use crate::models::middleware::instance::MiddlewareInstance;
 use crate::models::middleware::middleware::{initialise_middleware_registry, MiddlewareConfig};
 use crate::models::network::config::NetworkConfig;
 use crate::models::peers::config::PeerConfig;
-use crate::models::pipelines::config::Pipeline;
+use crate::models::pipelines::config::{Pipeline, PipelineMiddleware};
 use crate::models::services::services::initialise_service_registry;
 use crate::models::services::services::ServiceConfig;
 use crate::models::targets::config::TargetConfig;
@@ -1096,7 +1096,76 @@ impl Config {
                 }
             })?;
         }
+        self.validate_mesh_auth_placement()
+    }
+
+    /// Rejects split pipelines that list `mesh_auth` only in the `right` chain.
+    ///
+    /// `mesh_auth` does all its work on the request side: ingress checks the
+    /// JWT before the backend is called, and egress signs the outgoing
+    /// request. Its `right()` does nothing. A `mesh_auth` that appears only
+    /// in `right` would load and then check no tokens.
+    fn validate_mesh_auth_placement(&self) -> Result<(), ConfigError> {
+        // Sorted so the same bad config always reports the same pipeline.
+        let mut pipeline_names: Vec<&String> = self.pipelines.keys().collect();
+        pipeline_names.sort();
+
+        for pipeline_name in pipeline_names {
+            let PipelineMiddleware::Split { left, right } =
+                &self.pipelines[pipeline_name].middleware
+            else {
+                continue;
+            };
+            let mut right_only = None;
+            for name in right.iter().filter(|name| !left.contains(name)) {
+                let is_mesh_auth = self.is_mesh_auth_reference(name).map_err(|reason| {
+                    ConfigError::InvalidPipeline {
+                        name: pipeline_name.clone(),
+                        reason,
+                    }
+                })?;
+                if is_mesh_auth {
+                    right_only = Some(name);
+                    break;
+                }
+            }
+            if let Some(name) = right_only {
+                return Err(ConfigError::InvalidPipeline {
+                    name: pipeline_name.clone(),
+                    reason: format!(
+                        "middleware '{}' is mesh_auth and is listed only in the right (response) \
+                         chain, where it has no effect. List it in the left chain so tokens are \
+                         checked or attached before the backend is called",
+                        name
+                    ),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Returns true when a pipeline middleware name builds a `mesh_auth`.
+    ///
+    /// A name resolves to its `[middleware.<name>]` block when one exists.
+    /// Otherwise it is built as a type, so a bare `mesh_auth` counts. The
+    /// type is looked up in the extension registry, as request handling does,
+    /// so case differences such as `Mesh_Auth` and any aliases resolve the
+    /// same way here as at runtime.
+    fn is_mesh_auth_reference(&self, name: &str) -> Result<bool, String> {
+        let type_name = self
+            .middleware
+            .get(name)
+            .map(|instance| instance.middleware_type.as_str())
+            .unwrap_or(name);
+
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let registry = crate::extensions::get_registry();
+        let reg = registry
+            .read()
+            .map_err(|e| format!("Failed to acquire read lock on registry: {}", e))?;
+        Ok(reg
+            .find_middleware_factory(type_name)
+            .is_some_and(|factory| factory.type_name().eq_ignore_ascii_case("mesh_auth")))
     }
 
     fn validate_targets(&self) -> Result<(), ConfigError> {
@@ -1575,5 +1644,151 @@ mod tests {
 
         // Has remote API but polling is disabled
         assert!(!config.is_cloud_enabled());
+    }
+
+    fn config_with_pipeline(middleware: PipelineMiddleware) -> Config {
+        let mut config = Config::default();
+        config.middleware.insert(
+            "mesh_in".to_string(),
+            MiddlewareInstance {
+                middleware_type: "mesh_auth".to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config.middleware.insert(
+            "logger".to_string(),
+            MiddlewareInstance {
+                middleware_type: "log_dump".to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config.pipelines.insert(
+            "api".to_string(),
+            Pipeline {
+                description: String::new(),
+                networks: vec![],
+                endpoints: vec![],
+                backends: vec![],
+                middleware,
+                mesh: crate::models::pipelines::config::PipelineMesh::default(),
+            },
+        );
+        config
+    }
+
+    fn split(left: &[&str], right: &[&str]) -> PipelineMiddleware {
+        PipelineMiddleware::Split {
+            left: left.iter().map(|s| s.to_string()).collect(),
+            right: right.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn assert_rejects_right_only(config: &Config, middleware_name: &str) {
+        match config.validate_mesh_auth_placement() {
+            Err(ConfigError::InvalidPipeline { name, reason }) => {
+                assert_eq!(name, "api");
+                assert!(
+                    reason.contains(&format!("'{}'", middleware_name))
+                        && reason.contains("right (response) chain"),
+                    "unexpected reason: {}",
+                    reason
+                );
+            }
+            other => panic!("expected InvalidPipeline, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn mesh_auth_instance_only_in_right_chain_is_rejected() {
+        let config = config_with_pipeline(split(&["logger"], &["mesh_in"]));
+        assert_rejects_right_only(&config, "mesh_in");
+    }
+
+    #[test]
+    fn bare_mesh_auth_type_only_in_right_chain_is_rejected() {
+        let config = config_with_pipeline(split(&[], &["mesh_auth"]));
+        assert_rejects_right_only(&config, "mesh_auth");
+    }
+
+    #[test]
+    fn mixed_case_mesh_auth_instance_type_only_in_right_chain_is_rejected() {
+        // The registry looks types up case-insensitively, so "Mesh_Auth"
+        // builds a mesh_auth at runtime and must be caught here too.
+        let mut config = config_with_pipeline(split(&[], &["mesh_in"]));
+        config
+            .middleware
+            .get_mut("mesh_in")
+            .unwrap()
+            .middleware_type = "Mesh_Auth".to_string();
+        assert_rejects_right_only(&config, "mesh_in");
+    }
+
+    #[test]
+    fn mixed_case_bare_mesh_auth_only_in_right_chain_is_rejected() {
+        let config = config_with_pipeline(split(&[], &["MESH_AUTH"]));
+        assert_rejects_right_only(&config, "MESH_AUTH");
+    }
+
+    #[test]
+    fn mesh_auth_placement_reports_first_pipeline_by_name() {
+        let mut config = config_with_pipeline(split(&[], &["mesh_in"]));
+        let mut later = config.pipelines["api"].clone();
+        later.middleware = split(&[], &["mesh_in"]);
+        config.pipelines.insert("zz_later".to_string(), later);
+        // "api" sorts before "zz_later", so it is always the one reported.
+        for _ in 0..5 {
+            assert_rejects_right_only(&config, "mesh_in");
+        }
+    }
+
+    #[test]
+    fn mesh_auth_in_both_chains_is_accepted() {
+        let config = config_with_pipeline(split(&["mesh_in"], &["logger", "mesh_in"]));
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn mesh_auth_only_in_left_chain_is_accepted() {
+        let config = config_with_pipeline(split(&["mesh_in"], &["logger"]));
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn mesh_auth_in_list_format_is_accepted() {
+        let config = config_with_pipeline(PipelineMiddleware::List(vec!["mesh_in".to_string()]));
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn other_middleware_only_in_right_chain_is_accepted() {
+        let config = config_with_pipeline(split(&[], &["logger"]));
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn instance_named_mesh_auth_with_other_type_is_accepted_in_right_chain() {
+        // The name resolves to its block, so the block's type decides.
+        let mut config = config_with_pipeline(split(&[], &["mesh_auth"]));
+        config.middleware.insert(
+            "mesh_auth".to_string(),
+            MiddlewareInstance {
+                middleware_type: "log_dump".to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config
+            .validate_mesh_auth_placement()
+            .expect("placement should be accepted");
     }
 }
