@@ -345,7 +345,9 @@ storage_dir = "./data/dicom"     # Storage directory (optional)
 - `C-FIND` - Query operations (must enable explicitly)
 - `C-MOVE` - Transfer requests (must enable explicitly)
 - `C-GET` - Direct retrieval (must enable explicitly)
-- `C-STORE` - Store incoming datasets (planned)
+- `C-STORE` - Store incoming datasets (needs `enable_store = true`)
+
+**Study collection:** Set `store_unit = "study"` (with `enable_store = true`) to run the pipeline once per study instead of once per instance. The DIMSE adapter writes each instance under `<storage>/dimse-studies/<pipeline>/`, answers the C-STORE, and runs the pipeline when the study has been idle for `study_idle_ms` (default 3000). A failed run is retried with backoff (`study_retry_base_ms`, default 1000) up to `study_max_attempts` (default 5), then kept in `failed/`. `dimse_to_jmix` needs this mode: it packages the study and the backend (normally `jmix_backend`) sends the ZIP. DCMTK `storescp` ports cannot use study mode. See docs/adr/0002-dimse-study-collection.md and docs/migrations/20261122-dimse-to-jmix-study-collection.md.
 
 ### Complete Pipeline Example
 
