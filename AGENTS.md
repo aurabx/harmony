@@ -521,6 +521,16 @@ The transform middleware automatically preserves the original `normalized_data` 
 
 See the [Jolt-RS documentation](https://github.com/aurabx/jolt-rs) for complete specification details.
 
+## Working Protocols
+
+- **Operating mode:** Plan and Review
+- **Branches:** feature branch per ticket, gitflow naming (`feature/aura-NNNN-title`)
+- **Worktrees:** yes
+- **Pull requests:** no
+- **Merge target:** main (local merge)
+- **Human review:** plan approval before work; reviews by agents before merge
+- **Handoff:** after verification, with the commit and merge state
+
 <!-- automatic:rules:start -->
 # Working with the Automatic MCP Service
 
