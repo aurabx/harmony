@@ -5,28 +5,114 @@ use async_trait::async_trait;
 use dicom_core::dictionary::{DataDictionary, VirtualVr};
 use dicom_core::Tag;
 use dicom_dictionary_std::StandardDataDictionary;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// Which side of the pipeline a DICOM flatten or unflatten middleware runs on.
+///
+/// `Left` is the request on its way to the backend. `Right` is the response
+/// on its way back to the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApplySide {
+    Left,
+    Right,
+    #[default]
+    Both,
+}
+
+impl ApplySide {
+    pub fn includes_left(self) -> bool {
+        matches!(self, ApplySide::Left | ApplySide::Both)
+    }
+
+    pub fn includes_right(self) -> bool {
+        matches!(self, ApplySide::Right | ApplySide::Both)
+    }
+}
+
+/// Keys that option resolution adds to every instance's options.
+///
+/// `resolve_instance_options` injects `__instance_name` and, when the instance
+/// names an authentication, `authentication_def`. They are not user options,
+/// so the unknown-option check must let them through.
+fn is_injected_option(key: &str) -> bool {
+    key.starts_with("__") || key == "authentication_def"
+}
+
+/// Parses the options shared by `dicom_flatten` and `dicom_unflatten`.
+///
+/// `apply` is the only user option. It must be `"left"`, `"right"` or
+/// `"both"` (case-insensitive) and defaults to `"both"`. Any other key, or any
+/// other `apply` value, is an error, so a misconfigured instance fails at
+/// config load instead of silently running on the wrong side.
+pub(crate) fn parse_apply_option(
+    middleware_type: &str,
+    options: &std::collections::HashMap<String, Value>,
+) -> Result<ApplySide, String> {
+    let mut unknown: Vec<&str> = options
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "apply" && !is_injected_option(k))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(format!(
+            "{} does not support option(s) {}; the only supported option is 'apply'",
+            middleware_type,
+            unknown
+                .iter()
+                .map(|k| format!("'{}'", k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    let Some(value) = options.get("apply") else {
+        return Ok(ApplySide::default());
+    };
+    let side = value.as_str().ok_or_else(|| {
+        format!(
+            "{} option 'apply' must be a string (\"left\", \"right\" or \"both\"), got {}",
+            middleware_type, value
+        )
+    })?;
+    match side.to_ascii_lowercase().as_str() {
+        "left" => Ok(ApplySide::Left),
+        "right" => Ok(ApplySide::Right),
+        "both" => Ok(ApplySide::Both),
+        _ => Err(format!(
+            "{} option 'apply' must be \"left\", \"right\" or \"both\", got \"{}\"",
+            middleware_type, side
+        )),
+    }
+}
+
 /// Configuration for DICOM flatten middleware
-#[derive(Debug, Deserialize, Clone)]
-pub struct DicomFlattenConfig {}
+#[derive(Debug, Clone, Default)]
+pub struct DicomFlattenConfig {
+    pub apply: ApplySide,
+}
 
 /// Parses middleware configuration from options
 pub fn parse_config(
-    _options: &std::collections::HashMap<String, Value>,
+    options: &std::collections::HashMap<String, Value>,
 ) -> Result<DicomFlattenConfig, String> {
-    Ok(DicomFlattenConfig {})
+    Ok(DicomFlattenConfig {
+        apply: parse_apply_option("dicom_flatten", options)?,
+    })
 }
 
 /// DICOM JSON flattening middleware
 /// Converts standard DICOM JSON format (with vr/Value) to flat key-value pairs
-pub struct DicomFlattenMiddleware {}
+pub struct DicomFlattenMiddleware {
+    apply: ApplySide,
+}
 
 impl DicomFlattenMiddleware {
-    pub fn new(_config: DicomFlattenConfig) -> Self {
-        Self {}
+    pub fn new(config: DicomFlattenConfig) -> Self {
+        Self {
+            apply: config.apply,
+        }
     }
 }
 
@@ -36,6 +122,9 @@ impl Middleware for DicomFlattenMiddleware {
         &self,
         mut envelope: RequestEnvelope<Value>,
     ) -> Result<RequestEnvelope<Value>, Error> {
+        if !self.apply.includes_left() {
+            return Ok(envelope);
+        }
         // Flatten DICOM JSON in requests (e.g., C-STORE dataset)
         if let Some(ref data) = envelope.normalized_data {
             // Store snapshot before transformation if not already present
@@ -84,6 +173,9 @@ impl Middleware for DicomFlattenMiddleware {
         &self,
         mut envelope: ResponseEnvelope<Value>,
     ) -> Result<ResponseEnvelope<Value>, Error> {
+        if !self.apply.includes_right() {
+            return Ok(envelope);
+        }
         if let Some(ref data) = envelope.normalized_data {
             // Store snapshot before transformation if not already present
             if envelope.normalized_snapshot.is_none() {
@@ -356,6 +448,127 @@ mod tests {
 
     const PHI_MARKER: &str = "DOE^JANE-PHI-MARKER";
 
+    fn opts(pairs: &[(&str, Value)]) -> std::collections::HashMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    fn dicom_request() -> RequestEnvelope<Value> {
+        use crate::models::envelope::envelope::RequestEnvelopeBuilder;
+        let body = json!({ "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } } });
+        RequestEnvelopeBuilder::new()
+            .method("store")
+            .uri("dimse://scp/store")
+            .original_data(body.clone())
+            .normalized_data(Some(body))
+            .build()
+            .unwrap()
+    }
+
+    fn dicom_response() -> ResponseEnvelope<Value> {
+        use crate::models::envelope::envelope::{RequestEnvelopeBuilder, ResponseDetails};
+        let request = RequestEnvelopeBuilder::new()
+            .method("find")
+            .uri("dimse://scp/find")
+            .original_data(json!({}))
+            .build()
+            .unwrap();
+        let body = json!({ "matches": [{ "00100020": { "vr": "LO", "Value": ["PID1"] } }] });
+        ResponseEnvelope {
+            request_details: request.request_details.clone(),
+            response_details: ResponseDetails {
+                status: 200,
+                headers: std::collections::HashMap::new(),
+                metadata: std::collections::HashMap::new(),
+            },
+            command: None,
+            original_data: body.clone(),
+            normalized_data: Some(body),
+            normalized_snapshot: None,
+            in_process: Default::default(),
+        }
+    }
+
+    async fn run_both_sides(apply: &str) -> (bool, bool) {
+        let cfg = parse_config(&opts(&[("apply", json!(apply))])).unwrap();
+        let mw = DicomFlattenMiddleware::new(cfg);
+        let left = mw.left(dicom_request()).await.unwrap();
+        let right = mw.right(dicom_response()).await.unwrap();
+        let left_flat = left.normalized_data == Some(json!({ "dataset": { "00100020": "PID1" } }));
+        let right_flat =
+            right.normalized_data == Some(json!({ "matches": [{ "00100020": "PID1" }] }));
+        (left_flat, right_flat)
+    }
+
+    #[tokio::test]
+    async fn apply_left_flattens_only_the_request() {
+        assert_eq!(run_both_sides("left").await, (true, false));
+    }
+
+    #[tokio::test]
+    async fn apply_right_flattens_only_the_response() {
+        assert_eq!(run_both_sides("right").await, (false, true));
+    }
+
+    #[tokio::test]
+    async fn apply_both_flattens_request_and_response() {
+        assert_eq!(run_both_sides("both").await, (true, true));
+    }
+
+    #[tokio::test]
+    async fn apply_right_leaves_request_untouched() {
+        let cfg = parse_config(&opts(&[("apply", json!("right"))])).unwrap();
+        let before = dicom_request();
+        let after = DicomFlattenMiddleware::new(cfg)
+            .left(before.clone())
+            .await
+            .unwrap();
+        assert_eq!(after.original_data, before.original_data);
+        assert_eq!(after.normalized_data, before.normalized_data);
+        assert_eq!(after.normalized_snapshot, None);
+    }
+
+    #[test]
+    fn parse_config_defaults_apply_to_both() {
+        assert_eq!(parse_config(&opts(&[])).unwrap().apply, ApplySide::Both);
+    }
+
+    #[test]
+    fn parse_config_accepts_apply_case_insensitively() {
+        let cfg = parse_config(&opts(&[("apply", json!("Right"))])).unwrap();
+        assert_eq!(cfg.apply, ApplySide::Right);
+    }
+
+    #[test]
+    fn parse_config_rejects_unknown_apply_value() {
+        let err = parse_config(&opts(&[("apply", json!("response"))])).unwrap_err();
+        assert!(err.contains("'apply'") && err.contains("response"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_rejects_non_string_apply() {
+        let err = parse_config(&opts(&[("apply", json!(true))])).unwrap_err();
+        assert!(err.contains("must be a string"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_rejects_unknown_option() {
+        let err = parse_config(&opts(&[("aply", json!("left"))])).unwrap_err();
+        assert!(err.contains("'aply'"), "{err}");
+    }
+
+    #[test]
+    fn parse_config_allows_injected_options() {
+        let cfg = parse_config(&opts(&[
+            ("__instance_name", json!("flatten")),
+            ("apply", json!("left")),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.apply, ApplySide::Left);
+    }
+
     #[tokio::test]
     async fn left_debug_log_does_not_contain_payload_values() {
         use crate::models::envelope::envelope::RequestEnvelopeBuilder;
@@ -372,7 +585,7 @@ mod tests {
             .unwrap();
 
         let (log, _guard) = crate::logging::test_capture::capture_debug();
-        DicomFlattenMiddleware::new(DicomFlattenConfig {})
+        DicomFlattenMiddleware::new(DicomFlattenConfig::default())
             .left(envelope)
             .await
             .unwrap();
@@ -415,7 +628,7 @@ mod tests {
         };
 
         let (log, _guard) = crate::logging::test_capture::capture_debug();
-        DicomFlattenMiddleware::new(DicomFlattenConfig {})
+        DicomFlattenMiddleware::new(DicomFlattenConfig::default())
             .right(response)
             .await
             .unwrap();
@@ -444,7 +657,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let result = DicomFlattenMiddleware::new(DicomFlattenConfig {})
+        let result = DicomFlattenMiddleware::new(DicomFlattenConfig::default())
             .left(envelope)
             .await
             .unwrap();
@@ -467,7 +680,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let result = DicomFlattenMiddleware::new(DicomFlattenConfig {})
+        let result = DicomFlattenMiddleware::new(DicomFlattenConfig::default())
             .left(envelope)
             .await
             .unwrap();
