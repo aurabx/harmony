@@ -2002,9 +2002,9 @@ dependencies = [
 
 [[package]]
 name = "harmony-jolt"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14516043639f8d1512e67ebe5ad174f0a687fa649fbfcc97a94a786cd2d35966"
+checksum = "e349dc95845f949b1fe1cf7b313f07233030c3b6c57ea11b7407546d8876379b"
 dependencies = [
  "serde",
  "serde_json",
