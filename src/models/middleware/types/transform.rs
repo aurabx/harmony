@@ -1,9 +1,12 @@
 use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope};
 use crate::models::middleware::middleware::Middleware;
+use crate::models::middleware::types::denial_errors::TransformTimeout;
 use crate::models::services::types::dicom::STUDY_NOT_FOUND_METADATA_KEY;
 use crate::utils::Error;
 use async_trait::async_trait;
-use harmony_transform::{JoltTransformEngine, TransformConfig};
+use harmony_transform::{
+    JoltTransformEngine, TransformConfig, TransformError, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -21,6 +24,10 @@ pub struct JoltTransformMiddlewareConfig {
     /// Whether to debug log transform input and output
     #[serde(default = "default_debug")]
     pub debug: bool,
+    /// Time limit in milliseconds for one transform, including the wait for
+    /// a free transform slot. A timeout always fails the request.
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 fn default_apply() -> String {
@@ -35,12 +42,50 @@ fn default_debug() -> bool {
     false
 }
 
+pub(crate) fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+/// Read the optional `timeout_ms` option shared by the transform
+/// middleware types. A value that is not an integer from 1 to
+/// `MAX_TIMEOUT_MS` is rejected,
+/// so a typo cannot silently fall back to the default.
+pub(crate) fn parse_timeout_ms(options: &HashMap<String, Value>) -> Result<u64, String> {
+    match options.get("timeout_ms") {
+        None => Ok(default_timeout_ms()),
+        Some(value) => match value.as_u64() {
+            Some(ms) if (1..=MAX_TIMEOUT_MS).contains(&ms) => Ok(ms),
+            _ => Err(format!(
+                "'timeout_ms' must be an integer number of milliseconds from 1 to {MAX_TIMEOUT_MS}, got {value}"
+            )),
+        },
+    }
+}
+
+/// The error that fails a request whose transform ran out of time or was
+/// turned away for lack of a free slot. `fail_on_error = false` does not
+/// apply: passing the untransformed data on would hide that the proxy is
+/// overloaded.
+///
+/// A refusal is logged at WARN, since a flood of them is the load the queue
+/// cap exists to shed. A timeout, where a transform really ran too long, is
+/// logged at ERROR.
+pub(crate) fn capacity_failure(what: &str, err: &TransformError) -> Error {
+    if matches!(err, TransformError::Overloaded) {
+        tracing::warn!("{}: {}", what, err);
+    } else {
+        tracing::error!("{}: {}", what, err);
+    }
+    Box::new(TransformTimeout(format!("{what}: {err}")))
+}
+
 impl From<JoltTransformMiddlewareConfig> for TransformConfig {
     fn from(config: JoltTransformMiddlewareConfig) -> Self {
         TransformConfig {
             spec_path: config.spec_path,
             apply: config.apply,
             fail_on_error: config.fail_on_error,
+            timeout_ms: config.timeout_ms,
         }
     }
 }
@@ -109,7 +154,7 @@ impl Middleware for JoltTransformMiddleware {
                 );
             }
 
-            match self.engine.transform(transform_input) {
+            match self.engine.transform_bounded(transform_input).await {
                 Ok(transformed) => {
                     if self.debug && tracing::enabled!(tracing::Level::DEBUG) {
                         tracing::debug!(
@@ -249,6 +294,9 @@ impl Middleware for JoltTransformMiddleware {
                         .unwrap_or(serde_json::Value::Null);
                     tracing::debug!("Applied JOLT transform on left side");
                 }
+                Err(e) if e.is_capacity() => {
+                    return Err(capacity_failure("JOLT transform on left side", &e));
+                }
                 Err(e) => {
                     let error_msg = format!("JOLT transform failed on left side: {}", e);
                     if self.engine.should_fail_on_error() {
@@ -305,7 +353,7 @@ impl Middleware for JoltTransformMiddleware {
                     serde_json::to_string_pretty(&transform_input).unwrap_or_default()
                 );
             }
-            match self.engine.transform(transform_input) {
+            match self.engine.transform_bounded(transform_input).await {
                 Ok(transformed) => {
                     if self.debug && tracing::enabled!(tracing::Level::DEBUG) {
                         tracing::debug!(
@@ -355,6 +403,9 @@ impl Middleware for JoltTransformMiddleware {
                         .clone()
                         .unwrap_or(serde_json::Value::Null);
                     tracing::debug!("Applied JOLT transform on response (right side)");
+                }
+                Err(e) if e.is_capacity() => {
+                    return Err(capacity_failure("JOLT transform on response", &e));
                 }
                 Err(e) => {
                     let error_msg = format!("JOLT transform failed on response: {}", e);
@@ -413,11 +464,14 @@ pub fn parse_config(
         .and_then(|v| v.as_bool())
         .unwrap_or_else(default_debug);
 
+    let timeout_ms = parse_timeout_ms(options)?;
+
     Ok(JoltTransformMiddlewareConfig {
         spec_path,
         apply,
         fail_on_error,
         debug,
+        timeout_ms,
     })
 }
 
@@ -483,6 +537,7 @@ mod tests {
             apply: "left".to_string(),
             fail_on_error: true,
             debug: false,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
 
         let middleware = JoltTransformMiddleware::new(config).unwrap();
@@ -534,6 +589,7 @@ mod tests {
             apply: "left".to_string(),
             fail_on_error: true,
             debug: false,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         })
         .unwrap();
         let envelope = create_test_envelope(json!({ "id": 1 }));
@@ -567,6 +623,7 @@ mod tests {
             apply: "right".to_string(),
             fail_on_error: true,
             debug: false,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
 
         let middleware = JoltTransformMiddleware::new(config).unwrap();
@@ -616,6 +673,7 @@ mod tests {
             apply: "right".to_string(),
             fail_on_error: true,
             debug: false,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         })
         .unwrap();
 
@@ -652,6 +710,7 @@ mod tests {
             apply: "both".to_string(),
             fail_on_error: true,
             debug: false,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
         let middleware = JoltTransformMiddleware::new(config).unwrap();
 
@@ -682,6 +741,127 @@ mod tests {
         assert_eq!(config.spec_path, "/path/to/spec.json");
         assert_eq!(config.apply, "both");
         assert!(!config.fail_on_error);
+    }
+
+    /// Builds middleware with no transform slots and no room to wait, so
+    /// every transform is turned away for lack of capacity. The crate tests
+    /// cover the timeout path; both are capacity errors to the middleware.
+    fn middleware_with_no_free_slot(
+        apply: &str,
+        fail_on_error: bool,
+    ) -> (JoltTransformMiddleware, NamedTempFile) {
+        let spec = json!([{ "operation": "shift", "spec": { "data": { "*": "data.&" } } }]);
+        let temp_file = NamedTempFile::new().unwrap();
+        fs::write(&temp_file, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+        let config = JoltTransformMiddlewareConfig {
+            spec_path: temp_file.path().to_string_lossy().to_string(),
+            apply: apply.to_string(),
+            fail_on_error,
+            debug: false,
+            timeout_ms: 20,
+        };
+        let engine = JoltTransformEngine::new(config.into())
+            .unwrap()
+            .with_slots(harmony_transform::TransformSlots::new(0));
+        (
+            JoltTransformMiddleware {
+                engine,
+                debug: false,
+            },
+            temp_file,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_left_capacity_failure_fails_even_when_fail_on_error_is_false() {
+        let (middleware, _spec) = middleware_with_no_free_slot("left", false);
+
+        let err = middleware
+            .left(create_test_envelope(json!({"k": "v"})))
+            .await
+            .err()
+            .expect("a capacity failure must fail the request");
+
+        assert!(err.downcast_ref::<TransformTimeout>().is_some(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_left_timeout_fails_even_when_fail_on_error_is_false() {
+        let spec = json!([{ "operation": "shift", "spec": { "data": { "*": "data.&" } } }]);
+        let temp_file = NamedTempFile::new().unwrap();
+        fs::write(&temp_file, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+        let config = JoltTransformMiddlewareConfig {
+            spec_path: temp_file.path().to_string_lossy().to_string(),
+            apply: "left".to_string(),
+            fail_on_error: false,
+            debug: false,
+            timeout_ms: 20,
+        };
+        // One slot, already taken: the request waits in the queue until
+        // `timeout_ms` runs out, so the error is a Timeout, not a refusal.
+        let slots = harmony_transform::TransformSlots::new(1);
+        let _held = slots.hold_one().expect("free slot");
+        let middleware = JoltTransformMiddleware {
+            engine: JoltTransformEngine::new(config.into())
+                .unwrap()
+                .with_slots(slots),
+            debug: false,
+        };
+
+        let err = middleware
+            .left(create_test_envelope(json!({"k": "v"})))
+            .await
+            .err()
+            .expect("a timeout must fail the request");
+
+        assert!(err.downcast_ref::<TransformTimeout>().is_some(), "{err}");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_right_capacity_failure_fails_even_when_fail_on_error_is_false() {
+        let (middleware, _spec) = middleware_with_no_free_slot("right", false);
+        let response = request_to_response(create_test_envelope(json!({"k": "v"})));
+
+        let err = middleware
+            .right(response)
+            .await
+            .err()
+            .expect("a capacity failure must fail the request");
+
+        assert!(err.downcast_ref::<TransformTimeout>().is_some(), "{err}");
+    }
+
+    #[test]
+    fn test_parse_config_timeout_ms() {
+        let mut options = HashMap::new();
+        options.insert("spec_path".to_string(), json!("/path/to/spec.json"));
+        assert_eq!(
+            parse_config(&options, None).unwrap().timeout_ms,
+            DEFAULT_TIMEOUT_MS
+        );
+
+        options.insert("timeout_ms".to_string(), json!(2500));
+        assert_eq!(parse_config(&options, None).unwrap().timeout_ms, 2500);
+
+        options.insert("timeout_ms".to_string(), json!(MAX_TIMEOUT_MS));
+        assert_eq!(
+            parse_config(&options, None).unwrap().timeout_ms,
+            MAX_TIMEOUT_MS
+        );
+
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("2500"),
+            json!(null),
+            json!(MAX_TIMEOUT_MS + 1),
+        ] {
+            options.insert("timeout_ms".to_string(), bad.clone());
+            let err = parse_config(&options, None).expect_err("bad timeout_ms");
+            assert!(err.contains("timeout_ms"), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -734,6 +914,7 @@ mod tests {
             apply: "both".to_string(),
             fail_on_error: true,
             debug: true,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
         };
 
         let middleware = JoltTransformMiddleware::new(config).unwrap();

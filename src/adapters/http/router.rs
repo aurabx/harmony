@@ -4,7 +4,7 @@ use crate::config::config::Config;
 use crate::models::mesh::registry::{MeshContext, MeshRegistry};
 use crate::models::middleware::{
     AccessDenied, AuthFailure, AuthUnavailable, ContentTypeDenied, DicomObjectNotFound,
-    MethodDenied, PathDenied, RateLimitExceeded, UpstreamFailure,
+    MethodDenied, PathDenied, RateLimitExceeded, TransformTimeout, UpstreamFailure,
 };
 use crate::pipeline::{PipelineError, PipelineExecutor};
 use crate::router::route_table::{method_list, RouteLookup, RouteTable};
@@ -725,6 +725,8 @@ pub(crate) fn map_pipeline_error_to_status(err: &PipelineError) -> StatusCode {
                 StatusCode::UNSUPPORTED_MEDIA_TYPE
             } else if middleware_err.downcast_ref::<RateLimitExceeded>().is_some() {
                 StatusCode::TOO_MANY_REQUESTS
+            } else if middleware_err.downcast_ref::<TransformTimeout>().is_some() {
+                StatusCode::SERVICE_UNAVAILABLE
             } else if middleware_err.downcast_ref::<AccessDenied>().is_some() {
                 StatusCode::FORBIDDEN
             } else if middleware_err.downcast_ref::<UpstreamFailure>().is_some() {
@@ -888,6 +890,17 @@ mod tests {
         let status = map_pipeline_error_to_status(&pipeline_error);
 
         assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn test_map_transform_timeout_to_service_unavailable() {
+        let pipeline_error = PipelineError::MiddlewareError(Box::new(TransformTimeout(
+            "left side after 10s".to_string(),
+        )));
+
+        let status = map_pipeline_error_to_status(&pipeline_error);
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

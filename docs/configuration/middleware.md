@@ -2,7 +2,7 @@
 title: Middleware
 description: Reference for authentication, transform, path filter, and other built-in middleware.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -28,12 +28,35 @@ RequestEnvelope → Incoming Middleware<RequestEnvelope> → Backend<ResponseEnv
 
 **Key principle**: Middleware is protocol-agnostic. It works with envelopes, not raw protocol data.
 
+### Request-only middleware
+
+Some middleware does all its work on the request side and does nothing on the response side:
+
+- `jwt_auth` (also `jwtauth`)
+- `basic_auth`
+- `mesh_auth`
+- `path_filter`
+- `policies`
+
+With the split format, list these in `left`. Config load rejects a pipeline that lists one of them only in `right`, because there it would enforce nothing. Listing one in both chains is allowed. Types are matched the same way as at runtime, so case differences and aliases count. The check covers built-in middleware only. Middleware from an extension auth provider is not checked.
+
+```toml
+# Rejected: the filter never runs on requests.
+middleware.left = ["transform_request"]
+middleware.right = ["my_path_filter"]
+
+# Accepted.
+middleware.left = ["my_path_filter", "transform_request"]
+middleware.right = []
+```
+
 ## Error Handling
 
 Incoming middleware errors are mapped to HTTP status codes as follows:
 - **Authentication failures** (JWT/Basic auth credential problems): HTTP 401 Unauthorized
 - **Authentication unavailable** (the mesh JWKS source is unreachable, returns an error status, or serves a document that cannot be parsed): HTTP 503 Service Unavailable. The token may be valid, so the client should retry. A token whose key ID names a key the proxy cannot use is an authentication failure (401).
-- **All other middleware failures** (transform errors, internal failures): HTTP 500 Internal Server Error
+- **Transform out of capacity** (a `transform` or `metadata_transform` ran past its `timeout_ms`, or every transform slot was busy): HTTP 503 Service Unavailable. The DIMSE adapter answers 0xA701, or 0xA700 to a C-FIND. See [Transform Middleware](middleware-transforms.md).
+- **All other middleware failures** (other transform errors, internal failures): HTTP 500 Internal Server Error
 
 This ensures that only actual authentication problems result in 401 responses, while configuration errors, transform failures, and other internal issues correctly return 500.
 
@@ -108,6 +131,32 @@ Notes:
 - Configuration parsing for this middleware lives within the middleware module itself.
 
 Error handling: Authentication failures (missing/invalid/expired tokens) return HTTP 401 Unauthorized. Internal server errors (key parsing, configuration issues) return HTTP 500 Internal Server Error.
+
+### Mesh Auth
+
+`mesh_auth` checks or attaches the JWT that mesh members use to call each other. Harmony adds it on its own for mesh ingress and egress. See [mesh.md](mesh.md). List it yourself only for a pipeline outside a mesh context.
+
+```toml
+[middleware.mesh_in_auth]
+type = "mesh_auth"
+[middleware.mesh_in_auth.options]
+mesh_name = "my-mesh"
+provider = "local"      # "local" or "runbeam"
+direction = "ingress"   # "ingress" (default) or "egress"
+jwt_secret = "$MESH_JWT_SECRET"  # $NAME substitution; ${NAME} is not supported
+```
+
+Supported options: `mesh_name`, `provider`, `direction`, `jwt_secret`, `jwt_key_path`, `mesh_id`, `jwks_url` and `destination_url`. Each value must be a string. Any other option, or a value of another type, fails config load. Options merged from a linked `authentication` block are checked the same way.
+
+Defaults when an option is not set:
+
+- `mesh_name`: inferred when exactly one mesh is enabled. Otherwise it is required.
+- `provider`, `jwt_secret`, `mesh_id`, `jwks_url`: taken from the `[mesh.<mesh_name>]` block. `provider` falls back to `local` when no block matches.
+- `jwt_key_path`: taken from the mesh block's `jwt_private_key_path` for egress, or `jwt_public_key_path` for ingress.
+- `direction`: `ingress`.
+- `destination_url`: not set.
+
+`mesh_auth` does all its work on the request side. Ingress checks the token before the backend is called, and egress signs the outgoing request. With the split format, list it in `left`. See [Request-only middleware](#request-only-middleware).
 
 ## Transform Middleware
 
@@ -186,7 +235,7 @@ rules = [
 
 ### Behavior
 
-- Only applies to incoming requests (left side of middleware chain)
+- Only applies to incoming requests (left side of middleware chain). A pipeline that lists it only in `right` fails config load. See [Request-only middleware](#request-only-middleware).
 - Path matching uses the subpath after the endpoint's `path_prefix`
 - Trailing slashes are normalized (e.g., "/ImagingStudy/" matches "/ImagingStudy")
 - On denial: the middleware returns `PathDenied`; the HTTP adapter maps this to HTTP 404 with an empty body and does not invoke backends
