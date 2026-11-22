@@ -324,7 +324,9 @@ fn claims_only_studies_that_are_idle() {
     assert!(names_in(&c.staging_dir()).is_empty());
     let claim = c.claimed_dir().join(&claims[0]);
     assert!(claim.join(INSTANCES).join("1.2.3.1.dcm").exists());
-    assert_eq!(read_claim_state(&claim).unwrap(), ClaimState::default());
+    let state = read_claim_state(&claim).unwrap();
+    assert_eq!(state.attempts, 0);
+    assert!(state.claimed_at_ms > 0, "the claim time is recorded");
 }
 
 #[test]
@@ -429,7 +431,7 @@ async fn a_successful_run_removes_the_claim() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_local_access_denial_deletes_the_study_without_a_retry() {
+async fn a_local_access_denial_moves_the_study_to_failed_without_a_retry() {
     let dir = tempfile::tempdir().unwrap();
     let c = collector(dir.path());
     stage(&c, "1.2.3", "1.2.3.1", b"one").unwrap();
@@ -440,8 +442,40 @@ async fn a_local_access_denial_deletes_the_study_without_a_retry() {
 
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1, "never retried");
     assert!(names_in(&c.claimed_dir()).is_empty());
-    assert!(names_in(&c.failed_dir()).is_empty());
-    assert!(names_in(&c.root.join(DONE)).is_empty());
+    let failed = names_in(&c.failed_dir());
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        std::fs::read(
+            c.failed_dir()
+                .join(&failed[0])
+                .join(INSTANCES)
+                .join("1.2.3.1.dcm")
+        )
+        .unwrap(),
+        b"one",
+        "the instance is kept"
+    );
+}
+
+/// A study run never deletes data. Only a successful run removes its
+/// claim. Every failure, of any kind, ends with the study in `failed/`.
+#[tokio::test(flavor = "current_thread")]
+async fn no_run_failure_deletes_a_study() {
+    for outcome in [
+        Err(RunFailure::Denied { status: 403 }),
+        Err(RunFailure::Denied { status: 429 }),
+        Err(RunFailure::Failed {
+            kind: "store rejected",
+            status: Some(401),
+        }),
+        Err(RunFailure::Failed {
+            kind: "pipeline error",
+            status: None,
+        }),
+    ] {
+        assert!(study_is_kept_after(outcome).await, "{outcome:?}");
+    }
+    assert!(!study_is_kept_after(Ok(())).await, "a success removes it");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -673,7 +707,7 @@ async fn logs_never_contain_the_study_uid() {
 
     let text = failure_log(Err(RunFailure::Denied { status: 429 }), marker).await;
     assert!(
-        text.contains("denied by policy (status 429)"),
+        text.contains("failed (denied, status 429); moving it to failed/"),
         "log: {text}"
     );
     assert!(!text.contains("424242"), "a UID leaked: {text}");
@@ -820,4 +854,37 @@ pub(crate) async fn study_is_kept_after(outcome: Result<(), RunFailure>) -> bool
             .join("1.2.3.1.dcm")
             .is_file()
     })
+}
+
+/// A claim that another run holds for longer than ten idle times gets one
+/// WARN, naming only the claim id.
+#[tokio::test(flavor = "current_thread")]
+async fn a_claim_locked_too_long_is_warned_about_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = collector(dir.path());
+    stage(&c, "1.2.826.0.1.424242", "1.2.3.1", b"one").unwrap();
+    let claimed_at = later();
+    let claim_id = c.claim_idle(claimed_at).unwrap().claimed.pop().unwrap();
+    let _held = lock_claim(&c.claimed_dir().join(&claim_id))
+        .unwrap()
+        .expect("lock");
+    let runner = FakeRunner::ok();
+    let (log, _guard) = crate::logging::test_capture::capture_debug();
+
+    // Idle is 100 ms, so ten idle times is one second.
+    sweep(&c, &runner, claimed_at + Duration::from_millis(500)).await;
+    assert!(!log.contents().contains("locked by another run"));
+    for _ in 0..3 {
+        sweep(&c, &runner, claimed_at + Duration::from_secs(5)).await;
+    }
+
+    let text = log.contents();
+    assert_eq!(
+        text.matches("has been locked by another run").count(),
+        1,
+        "log: {text}"
+    );
+    assert!(text.contains(&claim_id), "log: {text}");
+    assert!(!text.contains("424242"), "log: {text}");
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
 }

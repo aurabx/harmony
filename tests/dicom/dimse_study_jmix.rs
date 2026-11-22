@@ -347,7 +347,7 @@ async fn a_full_study_refuses_the_next_instance_with_out_of_resources() {
     let storage = tempfile::tempdir().expect("storage");
     let input = tempfile::tempdir().expect("input");
     let scp_port = free_port();
-    let (upstream_port, _upstream) = start_upstream().await;
+    let (upstream_port, upstream) = start_upstream().await;
     let mut harness = ScpTestHarness::new(
         config_with(
             storage.path(),
@@ -359,11 +359,12 @@ async fn a_full_study_refuses_the_next_instance_with_out_of_resources() {
     );
     harness.start().await.expect("start test harness");
 
+    let refused = second_instance(input.path());
     let output = tokio::process::Command::new("storescu")
         .args(["-d", "-aet", "TEST_SCU", "-aec", "HARMONY_SCP", "127.0.0.1"])
         .arg(scp_port.to_string())
         .arg(sample_instance())
-        .arg(second_instance(input.path()))
+        .arg(&refused)
         .output()
         .await
         .expect("run storescu");
@@ -383,6 +384,25 @@ async fn a_full_study_refuses_the_next_instance_with_out_of_resources() {
         1,
         "only the second instance is refused: {log}"
     );
+
+    // The sender was not told the instance is stored, so it keeps it, and
+    // Harmony did not store it: the study goes upstream with one instance.
+    assert!(refused.is_file(), "the sender keeps the refused instance");
+    let received = wait_for(Duration::from_secs(20), || {
+        upstream.uploads.lock().unwrap().first().cloned()
+    })
+    .await
+    .expect("the study reaches the upstream");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(received.body.to_vec()))
+        .expect("the body opens as a ZIP");
+    let dicom_entries = (0..archive.len())
+        .filter(|&i| {
+            archive
+                .by_index(i)
+                .is_ok_and(|entry| entry.name().is_ok_and(|name| name.ends_with(".dcm")))
+        })
+        .count();
+    assert_eq!(dicom_entries, 1, "the refused instance is not in the study");
 
     harness.shutdown().await.expect("shutdown harness");
 }

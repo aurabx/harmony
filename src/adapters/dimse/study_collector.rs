@@ -105,6 +105,10 @@ struct StudyRecord {
 struct ClaimState {
     attempts: u32,
     next_attempt_at_ms: u64,
+    /// When the study was claimed, in milliseconds since the Unix epoch.
+    /// 0 when unknown, for a claim made before this field existed.
+    #[serde(default)]
+    claimed_at_ms: u64,
 }
 
 /// One pipeline run for a claimed study.
@@ -122,8 +126,9 @@ pub(crate) struct StudyRun {
 /// receiver, so it is always safe to log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunFailure {
-    /// A policy refused the study, with this HTTP status. Final: the study
-    /// is deleted and not retried.
+    /// The local `policies` middleware refused the study, with this HTTP
+    /// status. A retry would only repeat the refusal, so the study moves
+    /// straight to `failed/`. It is never deleted.
     Denied { status: u16 },
     /// Any other failure. The study is retried, then kept in `failed/`.
     Failed {
@@ -254,6 +259,8 @@ pub(crate) struct StudyCollector {
     in_flight: Mutex<HashMap<String, usize>>,
     /// Makes the instance-limit check and the link one step.
     stage_lock: Mutex<()>,
+    /// Claims already warned about as locked too long.
+    long_locked: Mutex<HashSet<String>>,
     /// Runs between creating the study folder and linking the instance, so
     /// a test can claim the folder at that moment.
     #[cfg(test)]
@@ -321,7 +328,11 @@ fn lock_claim(claim: &Path) -> Result<Option<ClaimLock>, StudyCollectionError> {
 /// How a claim stands before its run.
 enum Prepared {
     NotDue,
-    Locked,
+    /// Another run holds the claim. The claim's age, if known, is in
+    /// milliseconds.
+    Locked {
+        age_ms: Option<u64>,
+    },
     /// The claim cannot run and moves to `failed/`.
     Unusable(StudyCollectionError),
     /// The claim held no instance and was removed.
@@ -368,6 +379,7 @@ impl StudyCollector {
             settings,
             in_flight: Mutex::new(HashMap::new()),
             stage_lock: Mutex::new(()),
+            long_locked: Mutex::new(HashSet::new()),
             #[cfg(test)]
             before_link: Mutex::new(None),
             #[cfg(test)]
@@ -517,14 +529,12 @@ impl StudyCollector {
         record: &StudyRecord,
     ) -> Result<(), StudyCollectionError> {
         let instances = study_dir.join(INSTANCES);
-        let new_study = std::fs::symlink_metadata(study_dir).is_err();
         std::fs::create_dir_all(&instances).map_err(io_error("create the study folder"))?;
-        if new_study {
-            // The new study folder's entry lives in `staging/`. Without this
-            // sync a crash could lose the folder, and the acknowledged
-            // instance in it.
-            sync_path(&self.staging_dir(), "sync the staging folder")?;
-        }
+        // The study folder's entry lives in `staging/`. Without this sync a
+        // crash could lose the folder, and the acknowledged instance in it.
+        // It runs on every stage, because another C-STORE may have created
+        // the folder and not yet synced it.
+        sync_path(&self.staging_dir(), "sync the staging folder")?;
         self.write_record_if_missing(study_dir, record)?;
         #[cfg(test)]
         if let Some(hook) = self
@@ -693,7 +703,13 @@ impl StudyCollector {
             report.removed_empty.push(key.to_string());
             return Ok(());
         }
-        write_claim_state(&claim, ClaimState::default())?;
+        write_claim_state(
+            &claim,
+            ClaimState {
+                claimed_at_ms: millis_since_epoch(now),
+                ..ClaimState::default()
+            },
+        )?;
         report.claimed.push(claim_id);
         Ok(())
     }
@@ -715,7 +731,13 @@ impl StudyCollector {
         let claim = self.claimed_dir().join(claim_id);
         let lock = match lock_claim(&claim) {
             Ok(Some(lock)) => lock,
-            Ok(None) => return Prepared::Locked,
+            Ok(None) => {
+                let age_ms = read_claim_state(&claim)
+                    .ok()
+                    .filter(|state| state.claimed_at_ms > 0)
+                    .map(|state| now_ms.saturating_sub(state.claimed_at_ms));
+                return Prepared::Locked { age_ms };
+            }
             Err(e) => return Prepared::Skipped(e),
         };
         let mut state = match read_claim_state(&claim) {
@@ -770,11 +792,12 @@ impl StudyCollector {
         };
         let (state, lock, record, instance_count) = match prepared {
             Prepared::NotDue => return,
-            Prepared::Locked => {
+            Prepared::Locked { age_ms } => {
                 tracing::debug!(
                     "dimse study collection: claim {} is running elsewhere; skipped",
                     claim_id
                 );
+                self.warn_if_locked_too_long(claim_id, age_ms);
                 return;
             }
             Prepared::Skipped(e) => {
@@ -840,17 +863,39 @@ impl StudyCollector {
                 self.remove_claim(claim_id).await;
             }
             Some(Err(RunFailure::Denied { status })) => {
-                tracing::warn!(
-                    "dimse study collection: claim {} was denied by policy (status {}); \
-                     deleting it without a retry",
+                tracing::error!(
+                    "dimse study collection: claim {} failed (denied, status {}); \
+                     moving it to failed/ without a retry",
                     claim_id,
                     status
                 );
-                self.remove_claim(claim_id).await;
+                self.move_to_failed(claim_id).await;
             }
             Some(Err(failure)) => self.record_failure(claim_id, state, now_ms, failure).await,
         }
         drop(lock);
+    }
+
+    /// Warn, once per claim, when a claim has been locked by another run for
+    /// longer than ten idle times since it was claimed. A run that holds its
+    /// lock that long may be stuck.
+    fn warn_if_locked_too_long(&self, claim_id: &str, age_ms: Option<u64>) {
+        let limit = self.settings.idle.saturating_mul(10).as_millis() as u64;
+        if !age_ms.is_some_and(|age| age > limit) {
+            return;
+        }
+        let first_time = self
+            .long_locked
+            .lock()
+            .expect("long-locked registry poisoned")
+            .insert(claim_id.to_string());
+        if first_time {
+            tracing::warn!(
+                "dimse study collection: claim {} has been locked by another run for longer \
+                 than ten idle times",
+                claim_id
+            );
+        }
     }
 
     /// A run stopped by shutdown does not count as an attempt.
