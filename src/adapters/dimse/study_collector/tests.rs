@@ -673,3 +673,78 @@ async fn logs_never_contain_the_study_uid() {
     );
     assert!(!text.contains("424242"), "a UID leaked: {text}");
 }
+
+/// A C-STORE finishes linking after the sweep judged the folder empty and
+/// before it moved it. The instance was acknowledged, so it must survive as
+/// a claim.
+#[test]
+fn an_instance_staged_during_empty_folder_removal_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = collector(dir.path());
+    let key = key("1.2.3");
+    let study = c.staging_dir().join(&key);
+    std::fs::create_dir_all(study.join(INSTANCES)).unwrap();
+    std::fs::write(
+        study.join(STUDY_FILE),
+        serde_json::to_vec(&StudyRecord {
+            study_instance_uid: "1.2.3".to_string(),
+            peer: peer(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    *c.before_claim.lock().unwrap() = Some(Box::new(|study_dir: &Path| {
+        std::fs::write(study_dir.join(INSTANCES).join("1.2.3.1.dcm"), b"acked").unwrap();
+    }));
+
+    let report = c.claim_idle(later()).unwrap();
+
+    assert!(
+        report.removed_empty.is_empty(),
+        "{:?}",
+        report.removed_empty
+    );
+    assert_eq!(report.claimed.len(), 1);
+    let claim = c.claimed_dir().join(&report.claimed[0]);
+    assert_eq!(
+        std::fs::read(claim.join(INSTANCES).join("1.2.3.1.dcm")).unwrap(),
+        b"acked"
+    );
+}
+
+/// A 401, 403 or 429 from the upstream is a `Failed` run: the study is
+/// retried, then kept in `failed/`, never deleted.
+#[tokio::test(flavor = "current_thread")]
+async fn an_upstream_denial_status_is_retried_then_kept() {
+    for status in [401u16, 403, 429] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = collector_with(
+            dir.path(),
+            StudyCollectionSettings {
+                max_attempts: 2,
+                ..settings()
+            },
+        );
+        stage(&c, "1.2.3", "1.2.3.1", b"one").unwrap();
+        let runner = FakeRunner::answering(Err(RunFailure::Failed {
+            kind: "store rejected",
+            status: Some(status),
+        }));
+        let start = later();
+
+        sweep(&c, &runner, start).await;
+        assert_eq!(names_in(&c.claimed_dir()).len(), 1, "kept for a retry");
+        sweep(&c, &runner, start + Duration::from_secs(5)).await;
+
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 2, "status {status}");
+        assert!(names_in(&c.claimed_dir()).is_empty());
+        let failed = names_in(&c.failed_dir());
+        assert_eq!(failed.len(), 1, "status {status}");
+        assert!(c
+            .failed_dir()
+            .join(&failed[0])
+            .join(INSTANCES)
+            .join("1.2.3.1.dcm")
+            .is_file());
+    }
+}

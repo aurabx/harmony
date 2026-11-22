@@ -1518,16 +1518,30 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
     }
 }
 
-/// HTTP statuses that mean a policy refused the study. Such a refusal is
-/// final, so the study is not retried.
-fn is_denial_status(status: u16) -> bool {
-    matches!(status, 401 | 403 | 429)
+/// Whether `error` is a refusal by the local `policies` middleware.
+///
+/// `policies` is the only code that raises these four errors, and the
+/// executor passes them through as middleware errors. A status that a
+/// backend returns, even 401, 403 or 429, is never a denial: it is often a
+/// credential problem or a passing rate limit, and the study must survive it.
+fn is_local_policy_denial(error: &PipelineError) -> bool {
+    use crate::models::middleware::{
+        AccessDenied, ContentTypeDenied, MethodDenied, RateLimitExceeded,
+    };
+    let PipelineError::MiddlewareError(e) = error else {
+        return false;
+    };
+    e.downcast_ref::<AccessDenied>().is_some()
+        || e.downcast_ref::<RateLimitExceeded>().is_some()
+        || e.downcast_ref::<MethodDenied>().is_some()
+        || e.downcast_ref::<ContentTypeDenied>().is_some()
 }
 
 /// Judge the pipeline result of a study run.
 ///
-/// A policy denial, as a pipeline error or as a 401, 403 or 429 response, is
-/// `Denied`. Any other failure is `Failed`, with a kind and the status only.
+/// A refusal by the local `policies` middleware is `Denied`, with the HTTP
+/// status the HTTP adapter would give it. Every other failure, including any
+/// status a backend returned, is `Failed`, with a kind and the status only.
 fn study_run_outcome(
     result: Result<ResponseEnvelope<Vec<u8>>, PipelineError>,
 ) -> Result<(), RunFailure> {
@@ -1535,7 +1549,7 @@ fn study_run_outcome(
         Err(error) => {
             let status =
                 crate::adapters::http::router::map_pipeline_error_to_status(&error).as_u16();
-            if is_denial_status(status) {
+            if is_local_policy_denial(&error) {
                 Err(RunFailure::Denied { status })
             } else {
                 Err(RunFailure::Failed {
@@ -1546,9 +1560,6 @@ fn study_run_outcome(
         }
         Ok(response) => {
             let status = response.response_details.status;
-            if is_denial_status(status) {
-                return Err(RunFailure::Denied { status });
-            }
             PipelineQueryProvider::check_store_response(&response).map_err(|_| RunFailure::Failed {
                 kind: "store rejected",
                 status: Some(status),
@@ -3288,14 +3299,34 @@ module = ""
             denied(Box::new(RateLimitExceeded("rate".into()))),
             Err(RunFailure::Denied { status: 429 })
         );
+        assert_eq!(
+            denied(Box::new(crate::models::middleware::MethodDenied(
+                "GET".into()
+            ))),
+            Err(RunFailure::Denied { status: 405 })
+        );
+    }
+
+    /// An upstream 401, 403 or 429 is a credential problem or a passing rate
+    /// limit. The study must be kept for a retry, never deleted.
+    #[test]
+    fn study_run_outcome_never_treats_an_upstream_status_as_a_denial() {
         for status in [401u16, 403, 429] {
             let mut response = store_response(None, None);
             response.response_details.status = status;
             assert_eq!(
                 study_run_outcome(Ok(response)),
-                Err(RunFailure::Denied { status })
+                Err(RunFailure::Failed {
+                    kind: "store rejected",
+                    status: Some(status)
+                })
             );
         }
+        // A backend error that names a denial status is not a policy denial.
+        assert!(matches!(
+            study_run_outcome(Err(PipelineError::BackendError("HTTP 403".into()))),
+            Err(RunFailure::Failed { .. })
+        ));
     }
 
     #[test]
@@ -3349,5 +3380,80 @@ module = ""
             !text.contains("PACS refused"),
             "receiver text leaked: {text}"
         );
+    }
+
+    /// A study run that the local `policies` middleware refuses is a
+    /// `Denied` run, which deletes the study. This runs the real pipeline.
+    #[tokio::test]
+    async fn a_local_policies_denial_of_a_study_run_is_a_denial() {
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let toml = r#"
+            [proxy]
+            id = "study-denial-test"
+
+            [network.default]
+            enable_wireguard = false
+            interface = "wg0"
+            [network.default.http]
+            bind_address = "127.0.0.1"
+            bind_port = 0
+
+            [pipelines.study]
+            networks = ["default"]
+            endpoints = ["scp"]
+            backends = []
+            middleware = ["deny_policy"]
+
+            [endpoints.scp]
+            service = "dicom_scp"
+            [endpoints.scp.options]
+            local_aet = "HARMONY_SCP"
+            port = 11198
+            enable_store = true
+            store_unit = "study"
+
+            [middleware.deny_policy]
+            type = "policies"
+            [middleware.deny_policy.options]
+            policies = ["deny"]
+
+            [policies.deny]
+            id = "deny"
+            name = "Deny loopback"
+            enabled = true
+            rules = ["deny_loopback"]
+
+            [rules.deny_loopback]
+            id = "deny_loopback"
+            name = "Deny loopback"
+            type = "ip_deny"
+            weight = 100
+            enabled = true
+            [rules.deny_loopback.options]
+            ip_addresses = ["127.0.0.0/8"]
+
+            [services.dicom_scp]
+            module = ""
+        "#;
+        let config: Config = toml::from_str(toml).expect("config");
+        let dir = tempfile::tempdir().unwrap();
+        let run = StudyRun {
+            claim_id: "claim-1".to_string(),
+            meta: HashMap::from([
+                ("remote_addr".to_string(), "127.0.0.1".to_string()),
+                ("StudyInstanceUID".to_string(), "1.2.3".to_string()),
+            ]),
+            instance_count: 1,
+            local_study: crate::models::envelope::envelope::LocalStudyFolder::new(
+                dir.path().join("instances"),
+                dir.path().join("package"),
+            ),
+        };
+
+        let outcome = PipelineQueryProvider::new("study", "scp")
+            .run_study(&config, run)
+            .await;
+
+        assert_eq!(outcome, Err(RunFailure::Denied { status: 403 }));
     }
 }

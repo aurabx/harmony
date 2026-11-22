@@ -258,6 +258,10 @@ pub(crate) struct StudyCollector {
     /// a test can claim the folder at that moment.
     #[cfg(test)]
     before_link: Mutex<Option<Box<dyn FnMut(&Path) + Send>>>,
+    /// Runs after a sweep decides to claim or remove a staging folder and
+    /// before it renames the folder.
+    #[cfg(test)]
+    before_claim: Mutex<Option<Box<dyn FnMut(&Path) + Send>>>,
 }
 
 /// Holds a collector root in `ACTIVE_ROOTS` until dropped.
@@ -366,6 +370,8 @@ impl StudyCollector {
             stage_lock: Mutex::new(()),
             #[cfg(test)]
             before_link: Mutex::new(None),
+            #[cfg(test)]
+            before_claim: Mutex::new(None),
         }
     }
 
@@ -532,11 +538,25 @@ impl StudyCollector {
                     limit: self.settings.max_instances,
                 });
             }
+            // The link shares the received file's data, so syncing the
+            // received file first makes the staged instance durable.
+            sync_path(instance, "sync the received instance")?;
             link_instance(instance, &destination)?;
         }
-        sync_path(&destination, "sync the staged instance")?;
-        sync_path(&instances, "sync the study folder")?;
-        sync_path(study_dir, "sync the study folder")
+        // Once linked, the instance is in the study, even if a sweep claims
+        // the folder before its entry is synced. A retry would then stage it
+        // twice, so a folder that moved away is not an error here.
+        for folder in [instances.as_path(), study_dir] {
+            match sync_path(folder, "sync the study folder") {
+                Err(StudyCollectionError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Ok(())
+                }
+                other => other?,
+            }
+        }
+        Ok(())
     }
 
     /// Save `record` as the study's `study.json` unless one exists. The
@@ -600,6 +620,14 @@ impl StudyCollector {
         Ok(report)
     }
 
+    /// Claim one staged study, or remove it when it holds no instance.
+    ///
+    /// The checks here only decide whether to try. The rename into
+    /// `.claimed/` is the one step that takes the folder from the C-STOREs.
+    /// After it no C-STORE can write into the folder: one that is linking
+    /// fails and retries into a new staging folder. So emptiness is judged
+    /// on the renamed copy, never on the staging folder, and a folder that
+    /// gained an instance meanwhile is kept as a claim.
     fn claim_one(
         &self,
         key: &str,
@@ -608,21 +636,32 @@ impl StudyCollector {
         report: &mut ClaimReport,
     ) -> Result<(), StudyCollectionError> {
         let in_flight = self.in_flight(key);
-        let Some(scan) = scan_instances(&study_dir.join(INSTANCES))? else {
-            let modified = std::fs::metadata(study_dir)
-                .and_then(|m| m.modified())
-                .map_err(io_error("read a study folder's modification time"))?;
-            if in_flight == 0 && is_idle(modified, now, self.settings.idle) {
-                self.remove_safely(study_dir)
-                    .map_err(io_error("remove an empty study folder"))?;
-                report.removed_empty.push(key.to_string());
+        match scan_instances(&study_dir.join(INSTANCES))? {
+            None => {
+                let modified = std::fs::metadata(study_dir)
+                    .and_then(|m| m.modified())
+                    .map_err(io_error("read a study folder's modification time"))?;
+                if in_flight > 0 || !is_idle(modified, now, self.settings.idle) {
+                    return Ok(());
+                }
             }
-            return Ok(());
-        };
-        let too_old = is_idle(scan.oldest, now, self.settings.max_age);
-        if !too_old && (in_flight > 0 || !is_idle(scan.newest, now, self.settings.idle)) {
-            return Ok(());
+            Some(scan) => {
+                let too_old = is_idle(scan.oldest, now, self.settings.max_age);
+                if !too_old && (in_flight > 0 || !is_idle(scan.newest, now, self.settings.idle)) {
+                    return Ok(());
+                }
+            }
         }
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_claim
+            .lock()
+            .expect("test hook poisoned")
+            .as_mut()
+        {
+            hook(study_dir);
+        }
+
         let claim_id = uuid::Uuid::new_v4().to_string();
         let claim = self.claimed_dir().join(&claim_id);
         match std::fs::rename(study_dir, &claim) {
@@ -630,6 +669,14 @@ impl StudyCollector {
             // Another sweep got there first.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_error("claim a staged study")(e)),
+        }
+        // A crash here leaves a claim with no attempts file, which reads as
+        // no attempt yet, so the claim still runs.
+        if scan_instances(&claim.join(INSTANCES))?.is_none() {
+            self.remove_safely(&claim)
+                .map_err(io_error("remove an empty study folder"))?;
+            report.removed_empty.push(key.to_string());
+            return Ok(());
         }
         write_claim_state(&claim, ClaimState::default())?;
         report.claimed.push(claim_id);
