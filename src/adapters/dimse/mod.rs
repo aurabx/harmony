@@ -239,31 +239,29 @@ pub(crate) fn dcmtk_study_conflict(config: &Config, dcmtk: &ListenerGroup) -> Op
     ))
 }
 
-/// Why a study-mode endpoint on `group` would never receive a C-STORE, if
-/// one would not.
+/// Why a study-mode endpoint on `group` shares its C-STOREs with another
+/// endpoint, if it does.
 ///
-/// `MultiplexingQueryProvider` gives each operation to the first endpoint in
-/// the group that enables it. A study-mode endpoint behind another endpoint
-/// that also enables C-STORE would collect nothing.
+/// Endpoints on one `(bind_addr, port)` share a listener, and only one of
+/// them receives C-STORE. A study-mode endpoint must be the only endpoint on
+/// its listener that enables C-STORE, so the outcome never depends on the
+/// order endpoints are routed in.
 pub(crate) fn study_store_route_conflict(group: &ListenerGroup) -> Option<String> {
-    let owner = group
-        .endpoints
-        .iter()
-        .find(|ep| DimseAdapter::enabled_ops(&ep.options).contains(&DimseOp::Store))?;
-    let study = group
-        .endpoints
-        .iter()
-        .find(|ep| ep.store_unit_is_study() && *ep != owner)?;
+    let study = group.endpoints.iter().find(|ep| ep.store_unit_is_study())?;
+    let other = group.endpoints.iter().find(|ep| {
+        *ep != study && DimseAdapter::enabled_ops(&ep.options).contains(&DimseOp::Store)
+    })?;
     Some(format!(
-        "{} (pipeline '{}') sets store_unit = \"study\", but C-STORE on {}:{} goes to {} \
-         (pipeline '{}'), which takes the operation first. Give the study-mode endpoint its \
-         own port, or set enable_store = false on the other endpoint",
+        "{} (pipeline '{}') sets store_unit = \"study\", but {} (pipeline '{}') also enables \
+         C-STORE on {}:{}. A study-mode endpoint must be the only endpoint on its listener \
+         that enables C-STORE. Give it its own port, or set enable_store = false on the other \
+         endpoint",
         study.config_label(),
         study.pipeline_name,
+        other.config_label(),
+        other.pipeline_name,
         group.bind_addr,
-        group.port,
-        owner.config_label(),
-        owner.pipeline_name
+        group.port
     ))
 }
 
@@ -1365,41 +1363,34 @@ mod tests {
     }
 
     #[test]
-    fn a_study_endpoint_must_own_the_store_route() {
+    fn a_study_endpoint_must_be_the_only_store_endpoint_on_its_listener() {
         let named = |name: &str, options: serde_json::Value| ScpEndpointConfig {
             endpoint_name: name.into(),
             ..endpoint_with_options(options)
         };
-        let study = named(
-            "study",
-            serde_json::json!({"enable_store": true, "store_unit": "study"}),
-        );
-        let plain = named("plain", serde_json::json!({"enable_store": true}));
-        let finder = named("finder", serde_json::json!({"enable_find": true}));
+        let study = || {
+            named(
+                "study",
+                serde_json::json!({"enable_store": true, "store_unit": "study"}),
+            )
+        };
+        let plain = || named("plain", serde_json::json!({"enable_store": true}));
+        let finder = || named("finder", serde_json::json!({"enable_find": true}));
         let group = |endpoints: Vec<ScpEndpointConfig>| ListenerGroup {
             bind_addr: IpAddr::from([127, 0, 0, 1]),
             port: 11112,
             endpoints,
         };
 
-        let behind = study_store_route_conflict(&group(vec![
-            named("plain", serde_json::json!({"enable_store": true})),
-            named(
-                "study",
-                serde_json::json!({"enable_store": true, "store_unit": "study"}),
-            ),
-        ]))
-        .expect("the other endpoint takes C-STORE first");
-        assert!(behind.contains("endpoint 'study'"), "{behind}");
-        assert!(study_store_route_conflict(&group(vec![study, plain])).is_none());
-        assert!(study_store_route_conflict(&group(vec![
-            finder,
-            named(
-                "study",
-                serde_json::json!({"enable_store": true, "store_unit": "study"}),
-            ),
-        ]))
-        .is_none());
+        // Rejected whichever endpoint comes first.
+        for endpoints in [vec![plain(), study()], vec![study(), plain()]] {
+            let reason = study_store_route_conflict(&group(endpoints)).expect("conflict");
+            assert!(reason.contains("endpoint 'study'"), "{reason}");
+            assert!(reason.contains("endpoint 'plain'"), "{reason}");
+        }
+        assert!(study_store_route_conflict(&group(vec![finder(), study()])).is_none());
+        assert!(study_store_route_conflict(&group(vec![study()])).is_none());
+        assert!(study_store_route_conflict(&group(vec![plain(), finder()])).is_none());
     }
 
     #[test]

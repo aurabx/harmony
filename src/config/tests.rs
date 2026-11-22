@@ -566,28 +566,19 @@ fn test_study_pipelines_must_not_share_a_collector_folder() {
 }
 
 #[test]
-fn test_study_endpoint_must_own_the_store_route_of_its_listener() {
-    // Both endpoints listen on 11199 and enable C-STORE. Whichever comes
-    // first takes the route, so one order rejects and the other passes.
+fn test_study_endpoint_must_be_the_only_store_endpoint_on_its_listener() {
+    // Both endpoints listen on 11199 and enable C-STORE.
     let toml = two_study_pipelines("study", "other", 11199, "");
-    let config: Config = toml::from_str(&toml).expect("TOML parse error");
-    let groups = crate::adapters::dimse::all_listener_groups(&config);
-    let owner_is_study = groups[0]
-        .endpoints
-        .iter()
-        .find(|ep| ep.store_unit_is_study() || ep.endpoint_name == "scp_b")
-        .is_some_and(|ep| ep.endpoint_name == "scp_a");
-    let result = config.validate();
-    if owner_is_study {
-        assert!(result.is_ok(), "{:?}", result.err());
-    } else {
-        match result {
-            Err(ConfigError::InvalidEndpoint { name, reason }) => {
-                assert_eq!(name, "scp_a");
-                assert!(reason.contains("takes the operation first"), "{}", reason);
-            }
-            other => panic!("expected InvalidEndpoint, got {:?}", other.map(|_| ())),
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidEndpoint { name, reason }) => {
+            assert_eq!(name, "scp_a");
+            assert!(
+                reason.contains("the only endpoint on its listener"),
+                "{}",
+                reason
+            );
         }
+        other => panic!("expected InvalidEndpoint, got {:?}", other.map(|_| ())),
     }
 }
 
