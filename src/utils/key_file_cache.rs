@@ -78,6 +78,13 @@ struct CachedKey<K> {
 /// Keys are the path strings as given, so two spellings of one file get two
 /// entries. A relative path is resolved against the current directory on
 /// each load.
+///
+/// Entries are never evicted while their file still loads. A path dropped
+/// from the config keeps its entry until the process exits. The map is
+/// bounded by the number of distinct paths ever configured.
+///
+/// Outside unix the stamp is only the modified time and size. There, a
+/// same-size replacement that restores the old modified time is not seen.
 pub struct KeyFileCache<K> {
     entries: Mutex<HashMap<String, CachedKey<K>>>,
 }

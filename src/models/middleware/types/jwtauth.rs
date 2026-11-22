@@ -19,6 +19,19 @@ fn rsa_key_cache() -> &'static KeyFileCache<DecodingKey> {
     CACHE.get_or_init(KeyFileCache::default)
 }
 
+/// Why a key file's bytes are not a usable RSA public key.
+#[derive(Debug)]
+enum PemError {
+    /// Not text. Reported as a read failure, as it was before the cache.
+    NotUtf8,
+    Invalid(jsonwebtoken::errors::Error),
+}
+
+fn parse_rsa_pem(bytes: &[u8]) -> Result<DecodingKey, PemError> {
+    let pem = std::str::from_utf8(bytes).map_err(|_| PemError::NotUtf8)?;
+    DecodingKey::from_rsa_pem(pem.as_bytes()).map_err(PemError::Invalid)
+}
+
 #[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct JwtAuthConfig {
     pub public_key_path: String, // Path to the public key file (RS256) or unused for HS256
@@ -131,15 +144,19 @@ impl JwtAuthMiddleware {
         } else {
             // Strict RS256 path: must load a valid RSA public key
             let key = rsa_key_cache()
-                .load(&config.public_key_path, DecodingKey::from_rsa_pem)
+                .load(&config.public_key_path, parse_rsa_pem)
                 .map_err(|e| {
-                    let action = match e {
-                        KeyFileError::Read(_) => "read",
-                        KeyFileError::Parse(_) => "parse",
+                    let (action, detail) = match e {
+                        KeyFileError::Read(e) => ("read", e.to_string()),
+                        // The same text `read_to_string` gave before the cache.
+                        KeyFileError::Parse(PemError::NotUtf8) => {
+                            ("read", "stream did not contain valid UTF-8".to_string())
+                        }
+                        KeyFileError::Parse(PemError::Invalid(e)) => ("parse", e.to_string()),
                     };
                     format!(
                         "JWT: failed to {} RSA public key at '{}': {}. Set use_hs256=true with a secret for HS256.",
-                        action, config.public_key_path, e
+                        action, config.public_key_path, detail
                     )
                 })?;
             (key, Algorithm::RS256)
@@ -969,8 +986,17 @@ mod tests {
             .is_ok());
 
         // Rotate by atomic rename, as most deploy tools do.
+        // Two 2048-bit public key PEMs are the same size. A distinct
+        // modified time keeps the test independent of inode checks, which
+        // only unix has.
         let staged = dir.path().join("public.pem.new");
         std::fs::write(&staged, &new_public).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
         std::fs::rename(&staged, &path).unwrap();
 
         let after = JwtAuthMiddleware::try_new(rs256_config(&path_str)).unwrap();
@@ -1002,6 +1028,29 @@ mod tests {
             err.contains("JWT: failed to read RSA public key"),
             "{}",
             err
+        );
+    }
+
+    /// A binary key file, such as DER, failed in `read_to_string` before the
+    /// cache. The error text must stay the same.
+    #[test]
+    fn rs256_non_utf8_key_reports_the_same_read_error_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("public.der");
+        std::fs::write(&path, [0x30, 0x82, 0xff, 0xfe]).unwrap();
+        let path_str = path.to_string_lossy().to_string();
+        let old_cause = std::fs::read_to_string(&path).unwrap_err().to_string();
+
+        let err = JwtAuthMiddleware::try_new(rs256_config(&path_str))
+            .err()
+            .expect("a binary key must fail the build");
+
+        assert_eq!(
+            err,
+            format!(
+                "JWT: failed to read RSA public key at '{}': {}. Set use_hs256=true with a secret for HS256.",
+                path_str, old_cause
+            )
         );
     }
 
