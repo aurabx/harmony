@@ -457,7 +457,8 @@ impl JmixBackend {
         // A study's package streams from disk, so a large study is never
         // held in memory. A streamed body cannot be replayed, so a redirect
         // is not followed and the store fails on the 3xx status.
-        if let Some(zip) = study_package_zip(target_details, envelope) {
+        let streamed = study_package_zip(target_details, envelope);
+        if let Some(zip) = &streamed {
             let file = tokio::fs::File::open(&zip)
                 .await
                 .map_err(|e| Error::from(format!("Failed to open the study package: {}", e)))?;
@@ -495,6 +496,16 @@ impl JmixBackend {
 
         let status = response.status().as_u16();
         tracing::debug!("JMIX upstream response status: {}", status);
+        if streamed.is_some() && (300..400).contains(&status) {
+            // The URL and the study stay out of this line: it reaches
+            // production logs, and the location can hold anything.
+            tracing::error!(
+                "JMIX backend: the study upload got redirect status {}. A streamed study \
+                 cannot follow a redirect, so the study run fails. Point the backend at \
+                 the final upload URL",
+                status
+            );
+        }
 
         // Extract response headers
         let mut response_headers = HashMap::new();
@@ -1053,5 +1064,55 @@ mod tests {
             .metadata
             .insert("timeout_secs".to_string(), "0".to_string());
         assert!(request_timeout(&target).is_err());
+    }
+
+    /// A streamed study upload cannot follow a redirect. The 3xx comes back
+    /// and one ERROR names its status. `study_run_outcome` fails the run on
+    /// it (see `study_run_outcome_keeps_other_failures_for_a_retry`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_streamed_study_upload_fails_on_a_redirect() {
+        use crate::models::envelope::command::{Command, Operation};
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = followed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/jmix",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/stored?study=1.2.826.0.1.424242")],
+                    )
+                }),
+            )
+            .route(
+                "/stored",
+                axum::routing::post(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { axum::http::StatusCode::OK }
+                }),
+            );
+        let base_url = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut envelope = RequestEnvelope::new(Default::default(), b"{}".to_vec());
+        envelope.command = Some(Command::new(Operation::Store));
+        envelope.in_process.local_study = Some(study_with_package(dir.path(), b"zip"));
+        let (log, _guard) = crate::logging::test_capture::capture_debug();
+
+        let (status, _, _) = JmixBackend {}
+            .make_jmix_request(&upload_target(&base_url), &envelope, &HashMap::new())
+            .await
+            .expect("the upstream answers");
+
+        assert_eq!(status, 307);
+        assert_eq!(followed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let text = log.contents();
+        assert_eq!(
+            text.matches("the study upload got redirect status 307")
+                .count(),
+            1,
+            "log: {text}"
+        );
+        assert!(!text.contains("424242"), "log: {text}");
+        assert!(!text.contains("study="), "log: {text}");
     }
 }

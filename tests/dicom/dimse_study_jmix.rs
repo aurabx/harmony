@@ -81,6 +81,17 @@ async fn start_upstream() -> (u16, Upstream) {
 }
 
 fn config(storage: &Path, scp_port: u16, upstream_port: u16) -> Config {
+    config_with(storage, scp_port, upstream_port, "")
+}
+
+/// The study pipeline config, with `extra_scp_options` added to the
+/// `dicom_scp` endpoint.
+fn config_with(
+    storage: &Path,
+    scp_port: u16,
+    upstream_port: u16,
+    extra_scp_options: &str,
+) -> Config {
     let toml = format!(
         r#"
         [proxy]
@@ -121,6 +132,7 @@ fn config(storage: &Path, scp_port: u16, upstream_port: u16) -> Config {
         enable_store = true
         store_unit = "study"
         study_idle_ms = 500
+        {extra_scp_options}
 
         [middleware.to_jmix]
         type = "dimse_to_jmix"
@@ -318,6 +330,59 @@ async fn two_instances_of_a_study_become_one_upload() {
     // Give a second upload time to show up, then check there is none.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(upstream.uploads.lock().unwrap().len(), 1, "one upload");
+
+    harness.shutdown().await.expect("shutdown harness");
+}
+
+/// A study at `study_max_instances` refuses the next instance with 0xA700
+/// (Refused: Out of Resources), and the sender keeps that instance.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_full_study_refuses_the_next_instance_with_out_of_resources() {
+    if !dcmtk_available() {
+        eprintln!("Skipping test: storescu (DCMTK) not available");
+        return;
+    }
+
+    let storage = tempfile::tempdir().expect("storage");
+    let input = tempfile::tempdir().expect("input");
+    let scp_port = free_port();
+    let (upstream_port, _upstream) = start_upstream().await;
+    let mut harness = ScpTestHarness::new(
+        config_with(
+            storage.path(),
+            scp_port,
+            upstream_port,
+            "study_max_instances = 1",
+        ),
+        "default",
+    );
+    harness.start().await.expect("start test harness");
+
+    let output = tokio::process::Command::new("storescu")
+        .args(["-d", "-aet", "TEST_SCU", "-aec", "HARMONY_SCP", "127.0.0.1"])
+        .arg(scp_port.to_string())
+        .arg(sample_instance())
+        .arg(second_instance(input.path()))
+        .output()
+        .await
+        .expect("run storescu");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .to_lowercase();
+
+    assert!(
+        log.contains("0xa700"),
+        "storescu should see 0xA700 for the second instance: {log}"
+    );
+    assert_eq!(
+        log.matches("0xa700").count(),
+        1,
+        "only the second instance is refused: {log}"
+    );
 
     harness.shutdown().await.expect("shutdown harness");
 }
