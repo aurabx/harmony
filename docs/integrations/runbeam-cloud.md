@@ -2,7 +2,7 @@
 title: Runbeam Cloud Integration
 description: How to connect Harmony to Runbeam Cloud for authorisation and configuration polling.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Integration
 related:
   - configuration/configuration-file.md
@@ -183,7 +183,7 @@ The poller does not reload the config itself. It writes files, and the file watc
 
 - **Gateway changes**: written to the main config file. The watcher reloads it.
 - **Pipeline changes**: written to `pipelines/<name>.toml`. The watcher runs a full reload, but only if the pipelines directory existed when Harmony started. Otherwise the change applies on the next reload of the main config file. There is no per-pipeline reload.
-- **Transform and mesh changes**: written to the transforms and mesh directories. The watcher does not watch these, so they apply on the next reload of a watched file.
+- **Transform and mesh changes**: written to the transforms and mesh directories. The watcher does not watch these. A transform applies on the next request that uses it. A mesh change applies on the next reload of a watched file.
 
 See [Hot Configuration Reload](../configuration/hot-reload.md) for reload behavior details.
 

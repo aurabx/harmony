@@ -1,10 +1,11 @@
 use harmony_jolt::{transform, TransformSpec};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -214,6 +215,128 @@ where
         .map_err(|_| TransformError::Timeout(limit))?
 }
 
+/// The file state a cached spec is checked against.
+///
+/// On unix this also holds the inode and change time. The kernel stamps the
+/// modified time from a coarse clock, so two same-size writes within one
+/// tick can share it. Tools such as `cp -p` and `rsync -t` can also restore
+/// an old modified time. User space cannot set the change time, and an
+/// atomic rename gives a new inode, so these catch both cases.
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    /// None when the platform or filesystem gives no modified time.
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+/// A parsed spec and the file state it was read from.
+#[derive(Debug)]
+struct CachedSpec {
+    stamp: FileStamp,
+    spec: Arc<TransformSpec>,
+}
+
+/// Parsed JOLT specs, keyed by the `spec_path` string a config gives.
+///
+/// The proxy builds a transform engine twice per request. Reading and
+/// parsing a 3-4 KB spec each time cost about 240-360 us of blocking work on
+/// the tokio worker (AURA-2662). The cache keeps that cost to one `stat`.
+///
+/// An entry is reused only while the file's [`FileStamp`] is unchanged, so an
+/// edited spec still applies on the next request. A failed read or parse is
+/// not stored, and it removes any older entry for the path.
+///
+/// Keys are the path strings as given, so two spellings of one file get two
+/// entries. A relative path is resolved against the current directory on
+/// each load.
+#[derive(Debug, Default)]
+pub struct SpecCache {
+    entries: Mutex<HashMap<String, CachedSpec>>,
+}
+
+impl SpecCache {
+    /// The cache shared by every engine in the process.
+    fn shared() -> &'static Self {
+        static CACHE: OnceLock<SpecCache> = OnceLock::new();
+        CACHE.get_or_init(SpecCache::default)
+    }
+
+    /// Returns the parsed spec at `path`, reading it only when the file is
+    /// new to the cache or has changed since it was read.
+    pub fn load(&self, path: &str) -> Result<Arc<TransformSpec>, TransformError> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                self.lock().remove(path);
+                return Err(e.into());
+            }
+        };
+        let Some(stamp) = FileStamp::of(&metadata) else {
+            // No modified time on this platform or filesystem, so a change
+            // cannot be detected. Read every time, as before the cache.
+            return read_spec(path);
+        };
+
+        if let Some(cached) = self.lock().get(path) {
+            if cached.stamp == stamp {
+                return Ok(Arc::clone(&cached.spec));
+            }
+        }
+
+        // Read without the lock held, so a slow read does not block other
+        // specs. The file is stat'ed before it is read: if it changes in
+        // between, the stored time is older than the file, and the next
+        // load reads it again.
+        let spec = match read_spec(path) {
+            Ok(spec) => spec,
+            Err(e) => {
+                self.lock().remove(path);
+                return Err(e);
+            }
+        };
+        self.lock().insert(
+            path.to_string(),
+            CachedSpec {
+                stamp,
+                spec: Arc::clone(&spec),
+            },
+        );
+        Ok(spec)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedSpec>> {
+        // Every update is a single insert or remove, so the map is
+        // consistent even if a panic poisoned the lock.
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn read_spec(path: &str) -> Result<Arc<TransformSpec>, TransformError> {
+    let content = std::fs::read_to_string(path)?;
+    let spec: TransformSpec = serde_json::from_str(&content)?;
+    tracing::info!("Loaded JOLT transform spec from: {}", path);
+    Ok(Arc::new(spec))
+}
+
 pub struct JoltTransformEngine {
     spec: Arc<TransformSpec>,
     config: TransformConfig,
@@ -233,13 +356,10 @@ impl JoltTransformEngine {
                 MAX_TIMEOUT_MS, config.spec_path, config.timeout_ms
             )));
         }
-        let spec_content = std::fs::read_to_string(&config.spec_path)?;
-        let spec: TransformSpec = serde_json::from_str(&spec_content)?;
-
-        tracing::info!("Loaded JOLT transform spec from: {}", config.spec_path);
+        let spec = SpecCache::shared().load(&config.spec_path)?;
 
         Ok(Self {
-            spec: Arc::new(spec),
+            spec,
             timeout: Duration::from_millis(config.timeout_ms),
             config,
             slots: TransformSlots::shared(),
@@ -937,5 +1057,146 @@ mod tests {
             ]
         });
         assert_eq!(out, expected);
+    }
+
+    fn rename_spec(to: &str) -> String {
+        json!([{ "operation": "shift", "spec": { "name": to } }]).to_string()
+    }
+
+    fn spec_file(dir: &tempfile::TempDir, content: &str) -> String {
+        let path = dir.path().join("spec.json");
+        fs::write(&path, content).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn renamed(spec: &TransformSpec) -> Value {
+        transform(json!({ "name": "Ada" }), spec).unwrap()
+    }
+
+    #[test]
+    fn spec_cache_reuses_an_unchanged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spec_file(&dir, &rename_spec("first"));
+        let cache = SpecCache::default();
+
+        let a = cache.load(&path).unwrap();
+        let b = cache.load(&path).unwrap();
+
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn spec_cache_reads_an_edited_file_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spec_file(&dir, &rename_spec("first"));
+        let cache = SpecCache::default();
+        let before = cache.load(&path).unwrap();
+
+        // Same size as the first spec, so the modified time and the change
+        // time are what differ.
+        let later = SystemTime::now() + Duration::from_secs(5);
+        fs::write(&path, rename_spec("other")).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        let after = cache.load(&path).unwrap();
+
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(renamed(&after), json!({ "other": "Ada" }));
+
+        // The modified time is put back, so the size and change time differ.
+        fs::write(&path, rename_spec("longer_name")).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        assert_eq!(
+            renamed(&cache.load(&path).unwrap()),
+            json!({ "longer_name": "Ada" })
+        );
+    }
+
+    /// A tool such as `rsync -t` writes new content of the same size and
+    /// restores the old modified time. Only the change time differs.
+    #[cfg(unix)]
+    #[test]
+    fn spec_cache_reads_a_same_size_edit_with_a_restored_modified_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spec_file(&dir, &rename_spec("first"));
+        let cache = SpecCache::default();
+        cache.load(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Change times have nanosecond fields, but some kernels stamp them
+        // from a coarse clock. The wait makes sure the new one differs.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, rename_spec("other")).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        assert_eq!(
+            renamed(&cache.load(&path).unwrap()),
+            json!({ "other": "Ada" })
+        );
+    }
+
+    #[test]
+    fn spec_cache_forgets_a_spec_that_becomes_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spec_file(&dir, &rename_spec("first"));
+        let cache = SpecCache::default();
+        cache.load(&path).unwrap();
+
+        fs::write(&path, "{ not json, and longer than before").unwrap();
+
+        assert!(matches!(
+            cache.load(&path),
+            Err(TransformError::SpecParse(_))
+        ));
+        assert!(cache.lock().is_empty());
+    }
+
+    #[test]
+    fn spec_cache_fails_and_forgets_a_deleted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spec_file(&dir, &rename_spec("first"));
+        let cache = SpecCache::default();
+        cache.load(&path).unwrap();
+
+        fs::remove_file(&path).unwrap();
+
+        assert!(matches!(
+            cache.load(&path),
+            Err(TransformError::FileRead(_))
+        ));
+        assert!(cache.lock().is_empty());
+    }
+
+    #[test]
+    fn spec_cache_does_not_store_a_bad_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spec_file(&dir, "{ not json");
+        let cache = SpecCache::default();
+
+        assert!(matches!(
+            cache.load(&path),
+            Err(TransformError::SpecParse(_))
+        ));
+        assert!(cache.lock().is_empty());
+
+        fs::write(&path, rename_spec("fixed")).unwrap();
+        assert_eq!(
+            renamed(&cache.load(&path).unwrap()),
+            json!({ "fixed": "Ada" })
+        );
+    }
+
+    #[test]
+    fn engines_for_one_spec_share_the_parsed_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spec_file(&dir, &rename_spec("first"));
+
+        let a = JoltTransformEngine::from_spec_path(&path).unwrap();
+        let b = JoltTransformEngine::from_spec_path(&path).unwrap();
+
+        assert!(Arc::ptr_eq(&a.spec, &b.spec));
     }
 }
