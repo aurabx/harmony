@@ -831,7 +831,20 @@ async fn packaging_keeps_the_claim_locked_after_a_shutdown() {
 
     // Packaging finishes.
     runner.packaging.lock().unwrap().take();
-    assert!(lock_claim(&claim).unwrap().is_some(), "now released");
+    // A process that another test spawns in parallel can hold a copy of the
+    // lock's file descriptor until it calls exec, so the release is polled
+    // briefly rather than checked once.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let released = loop {
+        if lock_claim(&claim).unwrap().is_some() {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(released, "now released");
 }
 
 /// Run one study through the collector with `outcome` and one attempt, and
