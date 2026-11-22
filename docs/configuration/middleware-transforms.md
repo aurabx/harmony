@@ -19,6 +19,8 @@ Applies JSON-to-JSON transformations using JOLT specifications. Supports configu
 
 The transform works on JSON bodies only. A response with a text body, such as `text/html`, `text/plain` or `application/xml`, passes through unchanged. So does a body that is not valid JSON, even when its `Content-Type` says JSON. Do not rely on a response `transform` to remove data from a non-JSON response.
 
+Harmony keeps a parsed copy of each spec file. This also applies to `metadata_transform`. Before each use, Harmony checks the file's modified time and size. It reads the file again only when one of them has changed. So an edited spec applies on the next request, with no reload. A failed read or parse is not kept, so a fixed spec applies on the next request too.
+
 **Do not copy client data into `target_details.base_url`.** This applies to `transform` and `metadata_transform`. Harmony sends the target credential to whatever `base_url` holds, so a client that controls any part of it can receive that credential. No check in Harmony can tell a bad host from a good one. Use fixed values for `base_url`.
 
 Client data in `target_details.uri` is safer, but it can still reach any path on the upstream. Harmony treats `uri` as a path on `base_url`, so it adds a leading `/` when one is missing. Harmony fails the request with an error, which the client sees as 502, when the path of `uri` holds a `.` or `..` segment. The check also covers percent-encoded forms such as `%2e%2e`, forms the URL parser would turn into a dot segment, and forms some upstreams resolve, such as `..%2f` and `..;/`. It does not limit the other paths on that host, so check client values in your own spec or with `path_filter`.
