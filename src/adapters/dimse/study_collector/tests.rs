@@ -103,8 +103,13 @@ impl FakeRunner {
 
 #[async_trait]
 impl StudyRunner for FakeRunner {
-    async fn run_study(&self, run: StudyRun) -> Result<(), RunFailure> {
+    async fn run_study(&self, mut run: StudyRun) -> Result<(), RunFailure> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        // Keep the paths, not the claim's lock: a real run ends and drops it.
+        run.local_study = LocalStudyFolder::new(
+            run.local_study.instances_dir().to_path_buf(),
+            run.local_study.package_dir().to_path_buf(),
+        );
         self.runs.lock().unwrap().push(run);
         self.outcome
     }
@@ -424,7 +429,7 @@ async fn a_successful_run_removes_the_claim() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_policy_denial_deletes_the_study_without_a_retry() {
+async fn a_local_access_denial_deletes_the_study_without_a_retry() {
     let dir = tempfile::tempdir().unwrap();
     let c = collector(dir.path());
     stage(&c, "1.2.3", "1.2.3.1", b"one").unwrap();
@@ -747,4 +752,72 @@ async fn an_upstream_denial_status_is_retried_then_kept() {
             .join("1.2.3.1.dcm")
             .is_file());
     }
+}
+
+/// A runner that hands a copy of the study folder to work that outlives the
+/// run, as `dimse_to_jmix` does with its blocking packaging task.
+struct PackagingRunner {
+    started: tokio::sync::Notify,
+    packaging: Mutex<Option<LocalStudyFolder>>,
+}
+
+#[async_trait]
+impl StudyRunner for PackagingRunner {
+    async fn run_study(&self, run: StudyRun) -> Result<(), RunFailure> {
+        *self.packaging.lock().unwrap() = Some(run.local_study.clone());
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn packaging_keeps_the_claim_locked_after_a_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = collector(dir.path());
+    stage(&c, "1.2.3", "1.2.3.1", b"one").unwrap();
+    let runner = PackagingRunner {
+        started: tokio::sync::Notify::new(),
+        packaging: Mutex::new(None),
+    };
+    let cancel = CancellationToken::new();
+
+    tokio::join!(c.sweep(&runner, later(), &cancel), async {
+        runner.started.notified().await;
+        cancel.cancel();
+    });
+
+    let claim = c
+        .claimed_dir()
+        .join(names_in(&c.claimed_dir()).pop().expect("claim kept"));
+    assert_eq!(read_claim_state(&claim).unwrap().attempts, 0);
+    assert!(
+        lock_claim(&claim).unwrap().is_none(),
+        "packaging still holds the claim"
+    );
+
+    // Packaging finishes.
+    runner.packaging.lock().unwrap().take();
+    assert!(lock_claim(&claim).unwrap().is_some(), "now released");
+}
+
+/// Run one study through the collector with `outcome` and one attempt, and
+/// say whether the study ended in `failed/` with its instance.
+pub(crate) async fn study_is_kept_after(outcome: Result<(), RunFailure>) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let c = collector_with(
+        dir.path(),
+        StudyCollectionSettings {
+            max_attempts: 1,
+            ..settings()
+        },
+    );
+    stage(&c, "1.2.3", "1.2.3.1", b"one").unwrap();
+    sweep(&c, &FakeRunner::answering(outcome), later()).await;
+    names_in(&c.failed_dir()).iter().any(|claim| {
+        c.failed_dir()
+            .join(claim)
+            .join(INSTANCES)
+            .join("1.2.3.1.dcm")
+            .is_file()
+    })
 }

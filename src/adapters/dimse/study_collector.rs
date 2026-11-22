@@ -517,7 +517,14 @@ impl StudyCollector {
         record: &StudyRecord,
     ) -> Result<(), StudyCollectionError> {
         let instances = study_dir.join(INSTANCES);
+        let new_study = std::fs::symlink_metadata(study_dir).is_err();
         std::fs::create_dir_all(&instances).map_err(io_error("create the study folder"))?;
+        if new_study {
+            // The new study folder's entry lives in `staging/`. Without this
+            // sync a crash could lose the folder, and the acknowledged
+            // instance in it.
+            sync_path(&self.staging_dir(), "sync the staging folder")?;
+        }
         self.write_record_if_missing(study_dir, record)?;
         #[cfg(test)]
         if let Some(hook) = self
@@ -530,6 +537,10 @@ impl StudyCollector {
         }
 
         let destination = instances.join(file_name);
+        // The link shares the received file's data, so syncing the received
+        // file first makes the staged instance durable. It is synced before
+        // the lock, so a large instance does not hold up other C-STOREs.
+        sync_path(instance, "sync the received instance")?;
         {
             let _one_at_a_time = self.stage_lock.lock().expect("stage lock poisoned");
             let resend = std::fs::symlink_metadata(&destination).is_ok();
@@ -538,9 +549,6 @@ impl StudyCollector {
                     limit: self.settings.max_instances,
                 });
             }
-            // The link shares the received file's data, so syncing the
-            // received file first makes the staged instance durable.
-            sync_path(instance, "sync the received instance")?;
             link_instance(instance, &destination)?;
         }
         // Once linked, the instance is in the study, even if a sweep claims
@@ -664,15 +672,22 @@ impl StudyCollector {
 
         let claim_id = uuid::Uuid::new_v4().to_string();
         let claim = self.claimed_dir().join(&claim_id);
-        match std::fs::rename(study_dir, &claim) {
-            Ok(()) => {}
-            // Another sweep got there first.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(io_error("claim a staged study")(e)),
-        }
+        // Staging links under the same lock, so no link can land between the
+        // rename and the scan of the renamed copy. A link that started on
+        // the old path before the rename finished is seen by the scan.
+        let has_instances = {
+            let _no_links = self.stage_lock.lock().expect("stage lock poisoned");
+            match std::fs::rename(study_dir, &claim) {
+                Ok(()) => {}
+                // Another sweep got there first.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_error("claim a staged study")(e)),
+            }
+            scan_instances(&claim.join(INSTANCES))?.is_some()
+        };
         // A crash here leaves a claim with no attempts file, which reads as
         // no attempt yet, so the claim still runs.
-        if scan_instances(&claim.join(INSTANCES))?.is_none() {
+        if !has_instances {
             self.remove_safely(&claim)
                 .map_err(io_error("remove an empty study folder"))?;
             report.removed_empty.push(key.to_string());
@@ -797,7 +812,7 @@ impl StudyCollector {
                 lock,
                 record,
                 instance_count,
-            } => (state, lock, record, instance_count),
+            } => (state, Arc::new(lock), record, instance_count),
         };
 
         let claim = self.claimed_dir().join(claim_id);
@@ -807,7 +822,8 @@ impl StudyCollector {
             claim_id: claim_id.to_string(),
             meta,
             instance_count,
-            local_study: LocalStudyFolder::new(claim.join(INSTANCES), claim.join(PACKAGE)),
+            local_study: LocalStudyFolder::new(claim.join(INSTANCES), claim.join(PACKAGE))
+                .holding(Arc::clone(&lock) as crate::models::envelope::envelope::ClaimHold),
         };
         let outcome = tokio::select! {
             outcome = runner.run_study(run) => Some(outcome),

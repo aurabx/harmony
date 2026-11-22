@@ -1518,23 +1518,25 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
     }
 }
 
-/// Whether `error` is a refusal by the local `policies` middleware.
+/// Whether `error` is a final access refusal by the local `policies`
+/// middleware: an `AccessDenied`.
 ///
-/// `policies` is the only code that raises these four errors, and the
-/// executor passes them through as middleware errors. A status that a
-/// backend returns, even 401, 403 or 429, is never a denial: it is often a
-/// credential problem or a passing rate limit, and the study must survive it.
+/// `policies` raises `AccessDenied` for the IP allow and deny rules, for a
+/// deny rule of any type other than `rate_limit`, `method` and
+/// `content_type`, and when no allow rule matches. Only `policies` should
+/// raise it, because a study run that ends in it deletes the study.
+///
+/// A rate limit (`RateLimitExceeded`) passes, and `MethodDenied` or
+/// `ContentTypeDenied` on a study run is a configuration mistake. Those
+/// fail the run, which is retried. A status that a backend returns, even
+/// 401, 403 or 429, is never a denial either: it is often a credential
+/// problem or a passing rate limit, and the study must survive it.
 fn is_local_policy_denial(error: &PipelineError) -> bool {
-    use crate::models::middleware::{
-        AccessDenied, ContentTypeDenied, MethodDenied, RateLimitExceeded,
-    };
+    use crate::models::middleware::AccessDenied;
     let PipelineError::MiddlewareError(e) = error else {
         return false;
     };
     e.downcast_ref::<AccessDenied>().is_some()
-        || e.downcast_ref::<RateLimitExceeded>().is_some()
-        || e.downcast_ref::<MethodDenied>().is_some()
-        || e.downcast_ref::<ContentTypeDenied>().is_some()
 }
 
 /// Judge the pipeline result of a study run.
@@ -3287,24 +3289,34 @@ module = ""
 
     #[test]
     fn study_run_outcome_treats_a_policy_refusal_as_a_denial() {
-        use crate::models::middleware::types::denial_errors::{AccessDenied, RateLimitExceeded};
-        let denied = |e: Box<dyn std::error::Error + Send + Sync>| {
+        use crate::models::middleware::{
+            AccessDenied, ContentTypeDenied, MethodDenied, RateLimitExceeded,
+        };
+        let outcome = |e: Box<dyn std::error::Error + Send + Sync>| {
             study_run_outcome(Err(PipelineError::MiddlewareError(e)))
         };
         assert_eq!(
-            denied(Box::new(AccessDenied("ip".into()))),
+            outcome(Box::new(AccessDenied("ip".into()))),
             Err(RunFailure::Denied { status: 403 })
         );
-        assert_eq!(
-            denied(Box::new(RateLimitExceeded("rate".into()))),
-            Err(RunFailure::Denied { status: 429 })
-        );
-        assert_eq!(
-            denied(Box::new(crate::models::middleware::MethodDenied(
-                "GET".into()
-            ))),
-            Err(RunFailure::Denied { status: 405 })
-        );
+        // Only an access refusal is final. These are retried.
+        for (error, status) in [
+            (
+                Box::new(RateLimitExceeded("rate".into()))
+                    as Box<dyn std::error::Error + Send + Sync>,
+                429,
+            ),
+            (Box::new(MethodDenied("GET".into())), 405),
+            (Box::new(ContentTypeDenied("zip".into())), 415),
+        ] {
+            assert_eq!(
+                outcome(error),
+                Err(RunFailure::Failed {
+                    kind: "pipeline error",
+                    status: Some(status)
+                })
+            );
+        }
     }
 
     /// An upstream 401, 403 or 429 is a credential problem or a passing rate
@@ -3338,15 +3350,18 @@ module = ""
                 status: Some(502)
             })
         );
-        let mut response = store_response(None, None);
-        response.response_details.status = 500;
-        assert!(matches!(
-            study_run_outcome(Ok(response)),
-            Err(RunFailure::Failed {
-                status: Some(500),
-                ..
-            })
-        ));
+        for status in [307u16, 500] {
+            let mut response = store_response(None, None);
+            response.response_details.status = status;
+            assert_eq!(
+                study_run_outcome(Ok(response)),
+                Err(RunFailure::Failed {
+                    kind: "store rejected",
+                    status: Some(status)
+                }),
+                "a redirect the streamed upload could not follow fails the run"
+            );
+        }
         assert_eq!(study_run_outcome(Ok(store_response(None, None))), Ok(()));
     }
 
@@ -3455,5 +3470,111 @@ module = ""
             .await;
 
         assert_eq!(outcome, Err(RunFailure::Denied { status: 403 }));
+    }
+
+    /// A local `rate_limit` refusal passes. The study is retried and kept,
+    /// never deleted. This runs the real pipeline.
+    #[tokio::test]
+    async fn a_local_rate_limit_on_a_study_run_is_retried_and_kept() {
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let toml = r#"
+            [proxy]
+            id = "study-rate-limit-test"
+
+            [network.default]
+            enable_wireguard = false
+            interface = "wg0"
+            [network.default.http]
+            bind_address = "127.0.0.1"
+            bind_port = 0
+
+            [pipelines.study]
+            networks = ["default"]
+            endpoints = ["scp"]
+            backends = []
+            middleware = ["limit_policy"]
+
+            [endpoints.scp]
+            service = "dicom_scp"
+            [endpoints.scp.options]
+            local_aet = "HARMONY_SCP"
+            port = 11197
+            enable_store = true
+            store_unit = "study"
+
+            [middleware.limit_policy]
+            type = "policies"
+            [middleware.limit_policy.options]
+            policies = ["limit"]
+
+            [policies.limit]
+            id = "limit"
+            name = "One study a minute"
+            enabled = true
+            rules = ["allow_all_rule", "study_rate_limit"]
+
+            [rules.allow_all_rule]
+            id = "allow_all_rule"
+            name = "Allow all"
+            type = "allow_all"
+            weight = 100
+            enabled = true
+
+            [rules.study_rate_limit]
+            id = "study_rate_limit"
+            name = "Study rate limit"
+            type = "rate_limit"
+            weight = 90
+            enabled = true
+            [rules.study_rate_limit.options]
+            max_requests = 1
+            window_seconds = 60
+
+            [services.dicom_scp]
+            module = ""
+        "#;
+        let config: Config = toml::from_str(toml).expect("config");
+        let dir = tempfile::tempdir().unwrap();
+        // A peer address no other test uses, so the limit counts only these runs.
+        let peer = format!("10.{}.{}.{}", rand_octet(), rand_octet(), rand_octet());
+        let run = || StudyRun {
+            claim_id: "claim-1".to_string(),
+            meta: HashMap::from([
+                ("remote_addr".to_string(), peer.clone()),
+                ("StudyInstanceUID".to_string(), "1.2.3".to_string()),
+            ]),
+            instance_count: 1,
+            local_study: crate::models::envelope::envelope::LocalStudyFolder::new(
+                dir.path().join("instances"),
+                dir.path().join("package"),
+            ),
+        };
+        let provider = PipelineQueryProvider::new("study", "scp");
+
+        assert_eq!(provider.run_study(&config, run()).await, Ok(()));
+        let limited = provider.run_study(&config, run()).await;
+
+        assert_eq!(
+            limited,
+            Err(RunFailure::Failed {
+                kind: "pipeline error",
+                status: Some(429)
+            })
+        );
+        assert!(
+            crate::adapters::dimse::study_collector::tests::study_is_kept_after(limited).await,
+            "a rate-limited study is kept in failed/, never deleted"
+        );
+        assert!(
+            !crate::adapters::dimse::study_collector::tests::study_is_kept_after(Err(
+                RunFailure::Denied { status: 403 }
+            ))
+            .await,
+            "an access denial deletes the study"
+        );
+    }
+
+    fn rand_octet() -> u8 {
+        (uuid::Uuid::new_v4().as_u128() % 250) as u8 + 1
     }
 }

@@ -120,18 +120,55 @@ pub struct RequestInProcess {
 /// Only code in this crate can create one, and serde never reads or writes
 /// it (ADR 0001). So no request body can point middleware at a folder on
 /// this host. The paths sit inside the adapter's claim folder for the study.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct LocalStudyFolder {
     instances: PathBuf,
     package: PathBuf,
+    /// The claim's run lock. Every copy holds it, so the lock lasts until
+    /// the last copy drops: middleware that packages the study on a blocking
+    /// thread keeps the claim locked even after a shutdown dropped the run.
+    hold: Option<ClaimHold>,
 }
+
+/// A lock that a copy of a `LocalStudyFolder` keeps alive.
+pub(crate) type ClaimHold = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+impl std::fmt::Debug for LocalStudyFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalStudyFolder")
+            .field("instances", &self.instances)
+            .field("package", &self.package)
+            .field("holds_lock", &self.hold.is_some())
+            .finish()
+    }
+}
+
+/// Two folders are equal when they name the same paths. The lock is not
+/// part of the value.
+impl PartialEq for LocalStudyFolder {
+    fn eq(&self, other: &Self) -> bool {
+        self.instances == other.instances && self.package == other.package
+    }
+}
+
+impl Eq for LocalStudyFolder {}
 
 impl LocalStudyFolder {
     /// Only the DIMSE adapter's study collector calls this, for a claim
     /// folder it owns. Never build one from a path that came from a request,
     /// a response or a config value supplied at runtime.
     pub(crate) fn new(instances: PathBuf, package: PathBuf) -> Self {
-        Self { instances, package }
+        Self {
+            instances,
+            package,
+            hold: None,
+        }
+    }
+
+    /// Keep `lock` alive for as long as any copy of this folder exists.
+    pub(crate) fn holding(mut self, lock: ClaimHold) -> Self {
+        self.hold = Some(lock);
+        self
     }
 
     /// The folder that holds the study's Part 10 instances.
