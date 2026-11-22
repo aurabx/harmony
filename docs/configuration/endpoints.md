@@ -347,11 +347,11 @@ With `store_unit = "study"`, the pipeline runs once for each study, not once for
 3. **Pipeline Execution**: Harmony claims a study when no instance has arrived for `study_idle_ms` and no C-STORE for it is in progress. It also claims a study once its first instance is older than `study_max_age_ms`, even while instances still arrive. A later instance then starts a new study. Harmony moves the claimed study to `.claimed/<claim id>/` and runs the pipeline once, with a `Store` command. Middleware reads the study folder in the process (`local_study`, see [Envelope Types](../architecture/envelope-types.md#in-process-values)). The request body is `{"store_unit": "study", "instance_count": <n>}` and holds no path. Each claim is locked while it runs.
 4. **Outcome**:
    - A successful run removes the claim.
-   - A policy denial is final. A run that ends in HTTP 401, 403 or 429, or in a `policies` denial, deletes the study and is not retried.
+   - A denial by a local `policies` middleware is final. It deletes the study, which is not retried. A 401, 403 or 429 from the upstream is not a denial: it fails the run like any other error.
    - Any other failure keeps the claim and runs it again after `study_retry_base_ms`, then twice as long after each later failure, up to one hour. After `study_max_attempts` failed runs the study moves to `failed/<claim id>/` and Harmony logs an ERROR. Harmony never deletes a study that failed for any other reason.
    - A run stopped by shutdown does not count as an attempt. It runs again after a restart.
 
-Staged and claimed studies are on disk, so a restart resumes them. A staging folder that holds no instance is removed once it is idle. Harmony removes a folder by moving it into `done/` first, and clears `done/` at start. Logs name the claim id or staging key and the failure kind and status. They never show a UID or the receiver's error text.
+Staged and claimed studies are on disk, so a restart resumes them. A staging folder that holds no instance is removed once it is idle. Harmony judges a staging folder empty only after it has moved it into `.claimed/`, so an instance that arrives meanwhile is kept as a claim. Harmony removes a folder by moving it into `done/` first, and clears `done/` at start. Logs name the claim id or staging key and the failure kind and status. They never show a UID or the receiver's error text.
 
 Rules:
 
