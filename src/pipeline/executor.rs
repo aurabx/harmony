@@ -537,9 +537,11 @@ impl PipelineExecutor {
         let body = match Self::request_body_rewrite(&json_value, written_body)? {
             None => envelope.original_data,
             Some(rewrite) => {
-                // The endpoint's file holds the instance as received. After a
-                // rewrite the backend must use the new body instead.
+                // The endpoint's file holds the instance as received, and the
+                // study folder holds the study's package. After a rewrite the
+                // backend must use the new body instead of either.
                 in_process.local_instance = None;
+                in_process.local_study = None;
                 Self::align_body_headers(
                     &mut processed_json_envelope.request_details.headers,
                     &rewrite,
@@ -1440,42 +1442,93 @@ mod tests {
     }
 
     /// The study folder reaches the backend through the generic in-process
-    /// copy, with no code for it in the executor.
+    /// copy, with no code for it in the executor. A body rewrite clears it,
+    /// as it clears the local instance, so the backend sends the new body.
     #[tokio::test]
-    async fn test_local_study_reaches_the_backend() {
+    async fn test_backend_gets_the_local_study_only_without_a_body_rewrite() {
         use crate::models::envelope::command::{Command, Operation};
         use crate::models::envelope::envelope::LocalStudyFolder;
 
-        let pipeline = Pipeline {
-            description: "study pipeline".to_string(),
-            middleware: PipelineMiddleware::List(vec![]),
-            ..Default::default()
-        };
-        let body = serde_json::json!({ "store_unit": "study" });
-        let mut envelope = RequestEnvelope::builder()
-            .method("store")
-            .uri("dimse://scp/store")
-            .command(Some(Command::new(Operation::Store)))
-            .original_data(serde_json::to_vec(&body).unwrap())
-            .normalized_data(Some(body))
-            .build()
-            .unwrap();
         let study = LocalStudyFolder::new(
             "/var/harmony/claim/instances".into(),
             "/var/harmony/claim/package".into(),
         );
-        envelope.in_process.local_study = Some(study.clone());
+        let processed = |middleware: Vec<String>| {
+            let study = study.clone();
+            async move {
+                let pipeline = Pipeline {
+                    description: "study pipeline".to_string(),
+                    middleware: PipelineMiddleware::List(middleware),
+                    ..Default::default()
+                };
+                let body = serde_json::json!({ "store_unit": "study" });
+                let mut envelope = RequestEnvelope::builder()
+                    .method("store")
+                    .uri("dimse://scp/store")
+                    .command(Some(Command::new(Operation::Store)))
+                    .original_data(serde_json::to_vec(&body).unwrap())
+                    .normalized_data(Some(body))
+                    .build()
+                    .unwrap();
+                envelope.in_process.local_study = Some(study);
+                PipelineExecutor::process_incoming_middleware(
+                    envelope,
+                    "study",
+                    &pipeline,
+                    &Config::default(),
+                )
+                .await
+                .unwrap()
+                .in_process
+                .local_study
+            }
+        };
 
-        let processed = PipelineExecutor::process_incoming_middleware(
-            envelope,
-            "study",
-            &pipeline,
-            &Config::default(),
-        )
-        .await
-        .unwrap();
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        crate::extensions::get_registry()
+            .write()
+            .unwrap()
+            .register_middleware_factory(Box::new(RewriteBodyFactory));
 
-        assert_eq!(processed.in_process.local_study, Some(study));
+        assert_eq!(processed(vec![]).await, Some(study.clone()));
+        assert_eq!(processed(vec!["test_rewrite_body".to_string()]).await, None);
+    }
+
+    /// A middleware that replaces the request body.
+    struct RewriteBody;
+
+    #[async_trait::async_trait]
+    impl Middleware for RewriteBody {
+        async fn left(
+            &self,
+            mut envelope: RequestEnvelope<serde_json::Value>,
+        ) -> Result<RequestEnvelope<serde_json::Value>, Error> {
+            envelope.original_data = serde_json::json!({ "rewritten": true });
+            Ok(envelope)
+        }
+
+        async fn right(
+            &self,
+            envelope: ResponseEnvelope<serde_json::Value>,
+        ) -> Result<ResponseEnvelope<serde_json::Value>, Error> {
+            Ok(envelope)
+        }
+    }
+
+    struct RewriteBodyFactory;
+
+    impl crate::extensions::MiddlewareFactory for RewriteBodyFactory {
+        fn type_name(&self) -> &str {
+            "test_rewrite_body"
+        }
+
+        fn create(
+            &self,
+            _options: &HashMap<String, serde_json::Value>,
+            _config: Option<&Config>,
+        ) -> Result<Box<dyn Middleware>, String> {
+            Ok(Box::new(RewriteBody))
+        }
     }
 
     #[tokio::test]

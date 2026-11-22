@@ -144,7 +144,57 @@ impl LocalStudyFolder {
     pub fn package_dir(&self) -> &Path {
         &self.package
     }
+
+    fn package_record_path(&self) -> PathBuf {
+        self.package.join(STUDY_PACKAGE_FILE)
+    }
+
+    /// The package record that middleware saved in the package folder, if
+    /// any.
+    pub(crate) fn read_package(&self) -> Result<Option<StudyPackage>, String> {
+        match std::fs::read(self.package_record_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("decode the package record: {}", e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read the package record: {}", e)),
+        }
+    }
+
+    /// Save `package` as the package record, with a rename, so a crash never
+    /// leaves half a record.
+    pub(crate) fn write_package(&self, package: &StudyPackage) -> Result<(), String> {
+        let json =
+            serde_json::to_vec(package).map_err(|e| format!("encode the package record: {}", e))?;
+        let path = self.package_record_path();
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, json).map_err(|e| format!("write the package record: {}", e))?;
+        std::fs::rename(&temp, &path).map_err(|e| format!("save the package record: {}", e))
+    }
+
+    /// The ZIP of the study's finished package: built, stored and indexed.
+    /// `jmix_backend` streams this file as the body of a study's Store.
+    /// `None` until a middleware has finished the package.
+    pub fn package_zip(&self) -> Option<PathBuf> {
+        let package = self.read_package().ok()??;
+        let zip = package.zip?;
+        (package.indexed && zip.is_file()).then_some(zip)
+    }
 }
+
+/// The record of a study's package, kept in `LocalStudyFolder::package_dir`.
+/// A failed run keeps the claim, so a retry reads this and reuses the
+/// package instead of building it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StudyPackage {
+    pub(crate) jmix_id: String,
+    pub(crate) study_uid: String,
+    /// Where the ZIP is once the package is in the store.
+    pub(crate) zip: Option<PathBuf>,
+    pub(crate) indexed: bool,
+}
+
+const STUDY_PACKAGE_FILE: &str = "package.json";
 
 /// Details about the backend target that the request will be sent to.
 #[derive(Debug, Serialize, Deserialize, Clone)]

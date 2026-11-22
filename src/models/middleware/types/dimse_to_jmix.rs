@@ -3,31 +3,34 @@
 //! The DIMSE adapter collects a study's C-STORE instances on disk for a
 //! `dicom_scp` endpoint with `store_unit = "study"`, then runs the pipeline
 //! once for the study (ADR 0002). This middleware turns that study into a
-//! JMIX ZIP and makes the ZIP the request body, so the pipeline's backend
-//! (normally `jmix_backend`) sends it. It holds no state and sends nothing.
+//! JMIX package. It holds no state and sends nothing. The pipeline's backend
+//! (normally `jmix_backend`) streams the package's ZIP.
 //!
 //! `left()` on a `Store` request with `RequestInProcess::local_study`:
 //!
 //! 1. Builds the package with jmix_rs into the claim's package folder, then
 //!    moves it to `<storage>/jmix-store/<jmix_id>/` and indexes it with
 //!    `JmixIndex`. That is the layout `jmix_builder` serves packages from.
-//! 2. Sets the ZIP as the request body (`original_data = {"body_b64": ...}`)
-//!    with `content-type: application/zip`.
+//! 2. Records the package in the claim, where
+//!    `LocalStudyFolder::package_zip` finds the ZIP.
+//! 3. Sets `content-type: application/zip` and the `jmix_package_id`
+//!    metadata. It leaves the request body alone, so the executor keeps the
+//!    study folder for the backend.
 //!
-//! A failed run keeps its claim, so a retry finds `package.json` in the
-//! package folder and reuses the package. A study is never built or indexed
-//! twice.
+//! A failed run keeps its claim, so a retry finds the package record and
+//! reuses the package. A study is never built or indexed twice.
 
 use crate::globals::get_storage;
 use crate::models::envelope::command::Operation;
-use crate::models::envelope::envelope::{LocalStudyFolder, RequestEnvelope, ResponseEnvelope};
+use crate::models::envelope::envelope::{
+    LocalStudyFolder, RequestEnvelope, ResponseEnvelope, StudyPackage,
+};
 use crate::models::middleware::middleware::Middleware;
 use crate::models::middleware::types::jmix_index::{
     current_timestamp, get_jmix_index, JmixPackageInfo,
 };
 use crate::utils::Error;
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,9 +46,6 @@ const REMOVED_OPTIONS: [&str; 4] = [
 
 /// Where the removed options are explained.
 const MIGRATION_NOTE: &str = "docs/migrations/20261122-dimse-to-jmix-study-collection.md";
-
-/// The record of a package in the claim's package folder.
-const PACKAGE_STATE_FILE: &str = "package.json";
 
 /// Configuration parsed from middleware options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -120,27 +120,12 @@ impl Middleware for DimseToJmixMiddleware {
         })?;
 
         let cfg = self.cfg.clone();
-        let package = tokio::task::spawn_blocking(move || prepare_package(&study, &cfg))
+        let jmix_id = tokio::task::spawn_blocking(move || prepare_package(&study, &cfg))
             .await
             .map_err(|e| Error::from(format!("dimse_to_jmix: packaging stopped: {}", e)))?
             .map_err(|e| Error::from(format!("dimse_to_jmix: {}", e)))?;
+        tracing::debug!("dimse_to_jmix: package {} is ready to send", jmix_id);
 
-        let zip = tokio::fs::read(&package.zip).await.map_err(|e| {
-            Error::from(format!(
-                "dimse_to_jmix: read the ZIP of package {}: {}",
-                package.id, e
-            ))
-        })?;
-        tracing::debug!(
-            "dimse_to_jmix: package {} is the request body ({} bytes)",
-            package.id,
-            zip.len()
-        );
-
-        use base64::Engine;
-        envelope.original_data = serde_json::json!({
-            "body_b64": base64::engine::general_purpose::STANDARD.encode(&zip),
-        });
         set_zip_content_type(&mut envelope.request_details.headers);
         if let Some(target) = envelope.target_details.as_mut() {
             set_zip_content_type(&mut target.headers);
@@ -148,7 +133,7 @@ impl Middleware for DimseToJmixMiddleware {
         envelope
             .request_details
             .metadata
-            .insert("jmix_package_id".to_string(), package.id);
+            .insert("jmix_package_id".to_string(), jmix_id);
         Ok(envelope)
     }
 
@@ -167,81 +152,64 @@ fn set_zip_content_type(headers: &mut HashMap<String, String>) {
     headers.insert("content-type".to_string(), "application/zip".to_string());
 }
 
-/// A JMIX package in the store, ready to send.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PackageRef {
-    id: String,
-    zip: PathBuf,
-}
-
-/// How far packaging got for one claim. Saved in the claim's package
-/// folder, so a retry continues where the last run stopped.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PackageState {
-    jmix_id: String,
-    study_uid: String,
-    indexed: bool,
-}
-
-/// Build, store and index the package for `study`, or reuse the one an
-/// earlier run of the same claim made.
-fn prepare_package(
-    study: &LocalStudyFolder,
-    cfg: &DimseToJmixConfig,
-) -> Result<PackageRef, String> {
-    let package_dir = study.package_dir();
-    std::fs::create_dir_all(package_dir)
+/// Build, store and index the package for `study`, or finish the one an
+/// earlier run of the same claim started. Returns the package id.
+fn prepare_package(study: &LocalStudyFolder, cfg: &DimseToJmixConfig) -> Result<String, String> {
+    std::fs::create_dir_all(study.package_dir())
         .map_err(|e| format!("create the package folder: {}", e))?;
-    let state_path = package_dir.join(PACKAGE_STATE_FILE);
     let store_root = jmix_store_root()?;
 
-    let mut state = match read_state(&state_path)? {
-        Some(state) => state,
+    let mut package = match study.read_package()? {
+        Some(package) => package,
         None => {
-            let state = build_package(study, cfg)?;
-            write_state(&state_path, &state)?;
-            state
+            let package = build_package(study, cfg)?;
+            study.write_package(&package)?;
+            package
         }
     };
 
-    let stored = store_root.join(&state.jmix_id);
+    let stored = store_root.join(&package.jmix_id);
     if !stored.exists() {
-        let built = package_dir.join(&state.jmix_id);
-        std::fs::rename(&built, &stored)
-            .map_err(|e| format!("move package {} into the JMIX store: {}", state.jmix_id, e))?;
+        let built = study.package_dir().join(&package.jmix_id);
+        std::fs::rename(&built, &stored).map_err(|e| {
+            format!(
+                "move package {} into the JMIX store: {}",
+                package.jmix_id, e
+            )
+        })?;
+    }
+    let zip = stored.join(format!("{}.zip", package.jmix_id));
+    if !zip.is_file() {
+        return Err(format!("package {} has no ZIP", package.jmix_id));
+    }
+    if package.zip.as_deref() != Some(zip.as_path()) {
+        package.zip = Some(zip);
+        study.write_package(&package)?;
     }
 
-    if !state.indexed {
+    if !package.indexed {
         let index =
             get_jmix_index(&store_root).map_err(|e| format!("open the JMIX index: {}", e))?;
         index
             .index_package(&JmixPackageInfo {
-                id: state.jmix_id.clone(),
-                study_uid: state.study_uid.clone(),
+                id: package.jmix_id.clone(),
+                study_uid: package.study_uid.clone(),
                 path: stored.to_string_lossy().to_string(),
                 created_at: current_timestamp(),
             })
-            .map_err(|e| format!("index package {}: {}", state.jmix_id, e))?;
-        state.indexed = true;
-        write_state(&state_path, &state)?;
+            .map_err(|e| format!("index package {}: {}", package.jmix_id, e))?;
+        package.indexed = true;
+        study.write_package(&package)?;
     }
-
-    let zip = stored.join(format!("{}.zip", state.jmix_id));
-    if !zip.is_file() {
-        return Err(format!("package {} has no ZIP", state.jmix_id));
-    }
-    Ok(PackageRef {
-        id: state.jmix_id,
-        zip,
-    })
+    Ok(package.jmix_id)
 }
 
 /// Build the JMIX package for `study` into `<package_dir>/<jmix_id>/`.
 fn build_package(
     study: &LocalStudyFolder,
     cfg: &DimseToJmixConfig,
-) -> Result<PackageState, String> {
-    // A folder here without a saved state is from a build that stopped
+) -> Result<StudyPackage, String> {
+    // A folder here without a saved record is from a build that stopped
     // before it finished. It was never stored or indexed.
     clear_unfinished_builds(study.package_dir())?;
 
@@ -280,9 +248,10 @@ fn build_package(
         .as_ref()
         .and_then(|s| s.study_uid.clone())
         .unwrap_or_default();
-    Ok(PackageState {
+    Ok(StudyPackage {
         jmix_id,
         study_uid,
+        zip: None,
         indexed: false,
     })
 }
@@ -306,25 +275,6 @@ fn clear_unfinished_builds(package_dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn read_state(path: &Path) -> Result<Option<PackageState>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| format!("decode the package state: {}", e)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("read the package state: {}", e)),
-    }
-}
-
-/// Replace the package state with a rename, so a crash never leaves half a
-/// file.
-fn write_state(path: &Path, state: &PackageState) -> Result<(), String> {
-    let json = serde_json::to_vec(state).map_err(|e| format!("encode the package state: {}", e))?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, json).map_err(|e| format!("write the package state: {}", e))?;
-    std::fs::rename(&temp, path).map_err(|e| format!("save the package state: {}", e))
 }
 
 fn jmix_store_root() -> Result<PathBuf, String> {
@@ -385,6 +335,15 @@ mod tests {
         envelope
     }
 
+    fn study_zip_is_in_store(storage: &FilesystemStorage, out: &RequestEnvelope<Value>) -> bool {
+        let id = &out.request_details.metadata["jmix_package_id"];
+        storage
+            .subpath_str("jmix-store")
+            .join(id)
+            .join(format!("{}.zip", id))
+            .is_file()
+    }
+
     fn package_dirs(storage: &FilesystemStorage) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(storage.subpath_str("jmix-store")) else {
             return Vec::new();
@@ -396,31 +355,25 @@ mod tests {
             .collect()
     }
 
-    fn body_bytes(envelope: &RequestEnvelope<Value>) -> Vec<u8> {
-        use base64::Engine;
-        let b64 = envelope.original_data["body_b64"]
-            .as_str()
-            .expect("body_b64");
-        base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .expect("base64")
-    }
-
     #[tokio::test(flavor = "current_thread")]
     #[serial]
-    async fn packages_the_study_as_a_zip_body_and_indexes_it() {
+    async fn packages_the_study_and_leaves_the_body_alone() {
         reset_storage();
         let storage = create_test_storage("dtj-package");
         set_storage(storage.clone());
         let study = claimed_study(&storage);
 
+        let envelope = store_envelope(Some(study.clone()));
+        let body_before = envelope.original_data.clone();
         let out = DimseToJmixMiddleware::new(DimseToJmixConfig::default())
-            .left(store_envelope(Some(study)))
+            .left(envelope)
             .await
             .expect("packaged");
 
-        let zip = body_bytes(&out);
-        assert!(zip.starts_with(b"PK"), "the body is a ZIP");
+        assert_eq!(out.original_data, body_before, "the body is not rewritten");
+        let zip_path = study.package_zip().expect("the package ZIP is recorded");
+        let zip = std::fs::read(&zip_path).unwrap();
+        assert!(zip.starts_with(b"PK"), "the package is a ZIP");
         let id = out.request_details.metadata["jmix_package_id"].clone();
         let content_types: Vec<_> = out
             .request_details
@@ -459,13 +412,13 @@ mod tests {
         let mw = DimseToJmixMiddleware::new(DimseToJmixConfig::default());
 
         let first = mw.left(store_envelope(Some(study.clone()))).await.unwrap();
-        let second = mw.left(store_envelope(Some(study))).await.unwrap();
+        let second = mw.left(store_envelope(Some(study.clone()))).await.unwrap();
 
         assert_eq!(
             first.request_details.metadata["jmix_package_id"],
             second.request_details.metadata["jmix_package_id"]
         );
-        assert_eq!(body_bytes(&first), body_bytes(&second));
+        assert!(study_zip_is_in_store(&storage, &first));
         assert_eq!(package_dirs(&storage).len(), 1, "built once");
     }
 

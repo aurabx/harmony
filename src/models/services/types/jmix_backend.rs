@@ -332,10 +332,67 @@ fn redirect_policy_for(
 }
 
 /// Client settings for a JMIX request sent with `method`.
-fn jmix_client_builder(method: &str, options: &HashMap<String, Value>) -> reqwest::ClientBuilder {
+fn jmix_client_builder(
+    method: &str,
+    options: &HashMap<String, Value>,
+    timeout: std::time::Duration,
+) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(timeout)
         .redirect(redirect_policy_for(method, options))
+}
+
+/// The default timeout for a POST, which uploads a whole study.
+const DEFAULT_UPLOAD_TIMEOUT_SECS: u64 = 300;
+/// The default timeout for any other JMIX request.
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// The request timeout: the backend's `timeout_secs`, which the executor
+/// copies into the target metadata, or the default for `method`.
+///
+/// A `timeout_secs` that is not a whole number of seconds above zero fails
+/// the request, so a typo never leaves the default in force unnoticed.
+fn request_timeout(target_details: &TargetDetails) -> Result<std::time::Duration, Error> {
+    let default = if target_details.method.eq_ignore_ascii_case("POST") {
+        DEFAULT_UPLOAD_TIMEOUT_SECS
+    } else {
+        DEFAULT_REQUEST_TIMEOUT_SECS
+    };
+    let secs = match target_details.metadata.get("timeout_secs") {
+        None => default,
+        Some(text) => match text.parse::<u64>() {
+            Ok(secs) if secs > 0 => secs,
+            _ => {
+                return Err(Error::from(format!(
+                    "JMIX backend timeout_secs must be a whole number of seconds above 0, got {:?}",
+                    text
+                )))
+            }
+        },
+    };
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+/// The study package to stream as the body, if this request is a study's
+/// Store.
+///
+/// The executor gives the backend its own copy of the in-process values,
+/// and clears the study folder when middleware rewrote the body. So only
+/// the DIMSE adapter's study run, with its body untouched, reaches here
+/// with a package.
+fn study_package_zip(
+    target_details: &TargetDetails,
+    envelope: &RequestEnvelope<Vec<u8>>,
+) -> Option<std::path::PathBuf> {
+    use crate::models::envelope::command::Operation;
+    let is_store = envelope
+        .command
+        .as_ref()
+        .is_some_and(|c| c.operation == Operation::Store);
+    if !is_store || !target_details.method.eq_ignore_ascii_case("POST") {
+        return None;
+    }
+    envelope.in_process.local_study.as_ref()?.package_zip()
 }
 
 /// HTTP request helper for JmixBackend
@@ -347,9 +404,13 @@ impl JmixBackend {
         envelope: &RequestEnvelope<Vec<u8>>,
         options: &HashMap<String, Value>,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>), Error> {
-        let client = jmix_client_builder(&target_details.method, options)
-            .build()
-            .map_err(|e| Error::from(format!("Failed to create HTTP client: {}", e)))?;
+        let client = jmix_client_builder(
+            &target_details.method,
+            options,
+            request_timeout(target_details)?,
+        )
+        .build()
+        .map_err(|e| Error::from(format!("Failed to create HTTP client: {}", e)))?;
         self.send_jmix_request(&client, target_details, envelope, options)
             .await
     }
@@ -393,8 +454,24 @@ impl JmixBackend {
             request_builder = request_builder.header(key, value);
         }
 
-        // Add request body if present (for POST with ZIP uploads)
-        if !envelope.original_data.is_empty() {
+        // A study's package streams from disk, so a large study is never
+        // held in memory. A streamed body cannot be replayed, so a redirect
+        // is not followed and the store fails on the 3xx status.
+        if let Some(zip) = study_package_zip(target_details, envelope) {
+            let file = tokio::fs::File::open(&zip)
+                .await
+                .map_err(|e| Error::from(format!("Failed to open the study package: {}", e)))?;
+            let length = file
+                .metadata()
+                .await
+                .map_err(|e| Error::from(format!("Failed to read the study package size: {}", e)))?
+                .len();
+            request_builder = request_builder
+                .header("content-length", length.to_string())
+                .body(reqwest::Body::wrap_stream(
+                    tokio_util::io::ReaderStream::new(file),
+                ));
+        } else if !envelope.original_data.is_empty() {
             request_builder = request_builder.body(envelope.original_data.clone());
         }
 
@@ -776,10 +853,11 @@ mod tests {
 
         // The server's certificate is self-signed. Trusting it changes nothing
         // else in the builder under test.
-        let client = jmix_client_builder("POST", &HashMap::new())
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap();
+        let client =
+            jmix_client_builder("POST", &HashMap::new(), std::time::Duration::from_secs(30))
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap();
         let (status, _, _) = JmixBackend {}
             .send_jmix_request(
                 &client,
@@ -871,5 +949,109 @@ mod tests {
         let base_url = serve(app).await;
 
         assert_eq!(upload_to(&base_url).await, 200);
+    }
+
+    // ── Study package streaming and timeouts ────────────────────────────
+
+    /// A claim whose package folder records a finished ZIP holding `bytes`.
+    fn study_with_package(
+        dir: &std::path::Path,
+        bytes: &[u8],
+    ) -> crate::models::envelope::envelope::LocalStudyFolder {
+        use crate::models::envelope::envelope::{LocalStudyFolder, StudyPackage};
+        let study = LocalStudyFolder::new(dir.join("instances"), dir.join("package"));
+        std::fs::create_dir_all(study.package_dir()).unwrap();
+        let zip = dir.join("store").join("p1.zip");
+        std::fs::create_dir_all(zip.parent().unwrap()).unwrap();
+        std::fs::write(&zip, bytes).unwrap();
+        study
+            .write_package(&StudyPackage {
+                jmix_id: "p1".to_string(),
+                study_uid: String::new(),
+                zip: Some(zip),
+                indexed: true,
+            })
+            .unwrap();
+        study
+    }
+
+    #[tokio::test]
+    async fn a_study_store_streams_the_package_file() {
+        use crate::models::envelope::command::{Command, Operation};
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let app = axum::Router::new().route(
+            "/api/jmix",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().extend_from_slice(&body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let base_url = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let zip: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut envelope =
+            RequestEnvelope::new(Default::default(), br#"{"store_unit":"study"}"#.to_vec());
+        envelope.command = Some(Command::new(Operation::Store));
+        envelope.in_process.local_study = Some(study_with_package(dir.path(), &zip));
+
+        let (status, _, _) = JmixBackend {}
+            .make_jmix_request(&upload_target(&base_url), &envelope, &HashMap::new())
+            .await
+            .expect("sent");
+
+        assert_eq!(status, 200);
+        assert_eq!(
+            *received.lock().unwrap(),
+            zip,
+            "the file bytes, not the JSON body"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_requests_send_the_envelope_body() {
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let app = axum::Router::new().route(
+            "/api/jmix",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().extend_from_slice(&body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let base_url = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        // A study folder without a Store command is not a study upload.
+        let mut envelope = upload_envelope();
+        envelope.in_process.local_study = Some(study_with_package(dir.path(), b"zip-bytes"));
+
+        JmixBackend {}
+            .make_jmix_request(&upload_target(&base_url), &envelope, &HashMap::new())
+            .await
+            .expect("sent");
+
+        assert_eq!(*received.lock().unwrap(), b"zip");
+    }
+
+    #[test]
+    fn request_timeout_reads_timeout_secs_or_the_method_default() {
+        let mut target = upload_target("http://127.0.0.1:1");
+        assert_eq!(request_timeout(&target).unwrap().as_secs(), 300);
+        target.method = "GET".to_string();
+        assert_eq!(request_timeout(&target).unwrap().as_secs(), 30);
+        target
+            .metadata
+            .insert("timeout_secs".to_string(), "45".to_string());
+        assert_eq!(request_timeout(&target).unwrap().as_secs(), 45);
+        target
+            .metadata
+            .insert("timeout_secs".to_string(), "0".to_string());
+        assert!(request_timeout(&target).is_err());
     }
 }
