@@ -400,13 +400,13 @@ fn test_bare_json_extractor_reference_in_pipeline_is_accepted() {
 }
 
 #[test]
-fn test_dimse_to_jmix_middleware_rejects_empty_upstream_path() {
+fn test_dimse_to_jmix_middleware_rejects_upstream_path() {
     let toml = config_with_gate_middleware(
         r#"
         [middleware.gate]
         type = "dimse_to_jmix"
         [middleware.gate.options]
-        upstream_path = " "
+        upstream_path = "/api/jmix"
     "#,
     );
 
@@ -414,11 +414,252 @@ fn test_dimse_to_jmix_middleware_rejects_empty_upstream_path() {
         Err(ConfigError::InvalidMiddleware { name, reason }) => {
             assert_eq!(name, "gate");
             assert!(
-                reason.contains("upstream_path must not be empty"),
+                reason.contains("'upstream_path' was removed")
+                    && reason.contains("docs/migrations/"),
                 "unexpected reason: {}",
                 reason
             );
         }
         other => panic!("expected InvalidMiddleware, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// A DIMSE study pipeline: a `dicom_scp` endpoint with `endpoint_options`,
+/// `middleware`, and a `jmix_backend`.
+fn dimse_study_config(endpoint_options: &str, middleware: &str) -> String {
+    format!(
+        r#"
+        [proxy]
+        id = "dimse-study-validation-test"
+
+        [network.default]
+        enable_wireguard = false
+        interface = "wg0"
+        [network.default.http]
+        bind_address = "127.0.0.1"
+        bind_port = 8080
+
+        [pipelines.study]
+        networks = ["default"]
+        endpoints = ["scp"]
+        backends = ["jmix_upstream"]
+        middleware = {middleware}
+
+        [endpoints.scp]
+        service = "dicom_scp"
+        [endpoints.scp.options]
+        local_aet = "HARMONY_SCP"
+        bind_addr = "127.0.0.1"
+        port = 11199
+        {endpoint_options}
+
+        [middleware.to_jmix]
+        type = "dimse_to_jmix"
+
+        [backends.jmix_upstream]
+        service = "jmix_backend"
+        [backends.jmix_upstream.options]
+        base_url = "http://127.0.0.1:9"
+        path_prefix = "/api"
+
+        [services.dicom_scp]
+        module = ""
+        [services.jmix_backend]
+        module = ""
+    "#
+    )
+}
+
+#[test]
+fn test_dimse_to_jmix_is_accepted_with_a_study_mode_endpoint() {
+    let toml = dimse_study_config(
+        r#"enable_store = true
+        store_unit = "study""#,
+        r#"["to_jmix"]"#,
+    );
+    let result = load_config_from_str(&toml);
+    assert!(
+        result.is_ok(),
+        "expected valid config, got {:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn test_dimse_to_jmix_needs_a_study_mode_endpoint() {
+    for middleware in [r#"["to_jmix"]"#, r#"["dimse_to_jmix"]"#] {
+        let toml = dimse_study_config("enable_store = true", middleware);
+        match load_config_from_str(&toml) {
+            Err(ConfigError::InvalidPipeline { name, reason }) => {
+                assert_eq!(name, "study");
+                assert!(reason.contains("store_unit = \"study\""), "{}", reason);
+            }
+            other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+#[test]
+fn test_study_mode_needs_enable_store() {
+    let toml = dimse_study_config(r#"store_unit = "study""#, "[]");
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidEndpoint { name, reason }) => {
+            assert_eq!(name, "scp");
+            assert!(reason.contains("enable_store"), "{}", reason);
+        }
+        other => panic!("expected InvalidEndpoint, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn test_study_mode_is_rejected_on_a_dcmtk_port() {
+    let toml = dimse_study_config(
+        r#"enable_store = true
+        store_unit = "study"
+        use_dcmtk_store = true"#,
+        "[]",
+    );
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidEndpoint { name, reason }) => {
+            assert_eq!(name, "scp");
+            assert!(reason.contains("DCMTK storescp"), "{}", reason);
+        }
+        other => panic!("expected InvalidEndpoint, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// Two study-mode pipelines, `first` and `second`, each with its own
+/// `dicom_scp` endpoint. `extra` is appended to the config.
+fn two_study_pipelines(first: &str, second: &str, second_port: u16, extra: &str) -> String {
+    format!(
+        r#"
+        [proxy]
+        id = "dimse-study-validation-test"
+
+        [network.default]
+        enable_wireguard = false
+        interface = "wg0"
+        [network.default.http]
+        bind_address = "127.0.0.1"
+        bind_port = 8080
+
+        [pipelines."{first}"]
+        networks = ["default"]
+        endpoints = ["scp_a"]
+        backends = []
+        middleware = []
+
+        [pipelines."{second}"]
+        networks = ["default"]
+        endpoints = ["scp_b"]
+        backends = []
+        middleware = []
+
+        [endpoints.scp_a]
+        service = "dicom_scp"
+        [endpoints.scp_a.options]
+        local_aet = "HARMONY_SCP"
+        bind_addr = "127.0.0.1"
+        port = 11199
+        enable_store = true
+        store_unit = "study"
+
+        [endpoints.scp_b]
+        service = "dicom_scp"
+        [endpoints.scp_b.options]
+        local_aet = "HARMONY_SCP"
+        bind_addr = "127.0.0.1"
+        port = {second_port}
+        enable_store = true
+
+        [services.dicom_scp]
+        module = ""
+        {extra}
+    "#
+    )
+}
+
+#[test]
+fn test_study_pipelines_must_not_share_a_collector_folder() {
+    let toml = two_study_pipelines("study a", "study_a", 11200, "").replace(
+        "port = 11200\n        enable_store = true",
+        "port = 11200\n        enable_store = true\n        store_unit = \"study\"",
+    );
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidPipeline { reason, .. }) => {
+            assert!(
+                reason.contains("share the study collection folder"),
+                "{}",
+                reason
+            );
+        }
+        other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn test_study_endpoint_must_be_the_only_store_endpoint_on_its_listener() {
+    // Both endpoints listen on 11199 and enable C-STORE.
+    let toml = two_study_pipelines("study", "other", 11199, "");
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidEndpoint { name, reason }) => {
+            assert_eq!(name, "scp_a");
+            assert!(
+                reason.contains("the only endpoint on its listener"),
+                "{}",
+                reason
+            );
+        }
+        other => panic!("expected InvalidEndpoint, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn test_study_pipeline_rejects_consumers_of_a_single_instance() {
+    let storage = r#"
+        [pipelines.study]
+        networks = ["default"]
+        endpoints = ["scp"]
+        backends = ["archive"]
+        middleware = []
+
+        [endpoints.scp]
+        service = "dicom_scp"
+        [endpoints.scp.options]
+        local_aet = "HARMONY_SCP"
+        bind_addr = "127.0.0.1"
+        port = 11300
+        enable_store = true
+        store_unit = "study"
+
+        [backends.archive]
+        service = "storage"
+        [backends.archive.options]
+        root = "./tmp/archive"
+        content = "dicom_part10"
+
+        [services.storage]
+        module = ""
+    "#;
+    let toml = two_study_pipelines("a", "b", 11200, storage);
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidPipeline { name, reason }) => {
+            assert_eq!(name, "study");
+            assert!(reason.contains("dicom_part10"), "{}", reason);
+        }
+        other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
+    }
+
+    let toml = dimse_study_config(
+        r#"enable_store = true
+        store_unit = "study""#,
+        r#"["dicom_to_dicomweb"]"#,
+    );
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidPipeline { name, reason }) => {
+            assert_eq!(name, "study");
+            assert!(reason.contains("dicom_to_dicomweb"), "{}", reason);
+        }
+        other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
     }
 }

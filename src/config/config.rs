@@ -713,6 +713,7 @@ impl Config {
         self.validate_routes()?;
         self.validate_backends()?;
         self.validate_dimse_dcmtk_listeners()?;
+        self.validate_dimse_study_collection()?;
         self.validate_targets()?;
         self.validate_peers()?;
         self.validate_storage()?;
@@ -947,6 +948,143 @@ impl Config {
                         name: trigger.endpoint_name.clone(),
                         reason,
                     },
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the C-STORE study collection settings (ADR 0002).
+    ///
+    /// - DCMTK `storescp` must not serve a port with a `store_unit = "study"`
+    ///   endpoint, because it runs no pipeline and collects nothing.
+    /// - A pipeline has at most one study-mode endpoint, because the
+    ///   collector folder is per pipeline.
+    /// - A pipeline that uses `dimse_to_jmix` needs a study-mode endpoint.
+    ///   The middleware packages a collected study, and no other request
+    ///   carries one.
+    fn validate_dimse_study_collection(&self) -> Result<(), ConfigError> {
+        use crate::adapters::dimse::study_collector::root_name;
+        use crate::adapters::dimse::{
+            all_listener_groups, dcmtk_study_conflict, study_store_route_conflict,
+        };
+        use crate::models::services::types::dicom_scp::{parse_store_unit, StoreUnit};
+
+        for group in &all_listener_groups(self) {
+            if let Some(reason) = dcmtk_study_conflict(self, group) {
+                let name = group
+                    .dcmtk_trigger()
+                    .map(|(trigger, _)| trigger.endpoint_name.clone())
+                    .unwrap_or_default();
+                return Err(ConfigError::InvalidEndpoint { name, reason });
+            }
+            if let Some(reason) = study_store_route_conflict(group) {
+                let name = group
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.store_unit_is_study())
+                    .map(|ep| ep.endpoint_name.clone())
+                    .unwrap_or_default();
+                return Err(ConfigError::InvalidEndpoint { name, reason });
+            }
+        }
+
+        // Study pipelines whose collector folders would be the same folder.
+        let mut roots: HashMap<String, &String> = HashMap::new();
+
+        let mut names: Vec<&String> = self.pipelines.keys().collect();
+        names.sort();
+        for name in names {
+            let pipeline = &self.pipelines[name];
+            let study_endpoints: Vec<&String> = pipeline
+                .endpoints
+                .iter()
+                .filter(|ep| {
+                    self.endpoints.get(*ep).is_some_and(|endpoint| {
+                        endpoint.service.eq_ignore_ascii_case("dicom_scp")
+                            && matches!(
+                                parse_store_unit(
+                                    endpoint.options.as_ref().unwrap_or(&DEFAULT_OPTIONS)
+                                ),
+                                Ok(StoreUnit::Study(_))
+                            )
+                    })
+                })
+                .collect();
+            if study_endpoints.len() > 1 {
+                return Err(ConfigError::InvalidPipeline {
+                    name: name.clone(),
+                    reason: format!(
+                        "endpoints {:?} both set store_unit = \"study\". A pipeline can collect studies \
+                         from one dicom_scp endpoint only",
+                        study_endpoints
+                    ),
+                });
+            }
+
+            let uses_middleware = |wanted: &str| {
+                pipeline
+                    .middleware
+                    .left_chain()
+                    .into_iter()
+                    .chain(pipeline.middleware.right_chain())
+                    .any(|mw| {
+                        let middleware_type = self
+                            .middleware
+                            .get(&mw)
+                            .map_or(mw.as_str(), |m| m.middleware_type.as_str());
+                        middleware_type.eq_ignore_ascii_case(wanted)
+                    })
+            };
+            let uses_dimse_to_jmix = uses_middleware("dimse_to_jmix");
+
+            if !study_endpoints.is_empty() {
+                let root = root_name(name).map_err(|e| ConfigError::InvalidPipeline {
+                    name: name.clone(),
+                    reason: format!("the study collection folder cannot be named: {}", e),
+                })?;
+                if let Some(other) = roots.insert(root.clone(), name) {
+                    return Err(ConfigError::InvalidPipeline {
+                        name: name.clone(),
+                        reason: format!(
+                            "pipelines '{}' and '{}' would share the study collection folder \
+                             dimse-studies/{}. Rename one of them",
+                            other, name, root
+                        ),
+                    });
+                }
+
+                // A study run carries the study folder, not one instance, so a
+                // consumer of the local instance would have nothing to read.
+                let part10_storage = pipeline.backends.iter().any(|b| {
+                    self.backends.get(b).is_some_and(|backend| {
+                        backend.service.eq_ignore_ascii_case("storage")
+                            && backend
+                                .options
+                                .as_ref()
+                                .and_then(|o| o.get("content"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|c| c.eq_ignore_ascii_case("dicom_part10"))
+                    })
+                });
+                if part10_storage || uses_middleware("dicom_to_dicomweb") {
+                    return Err(ConfigError::InvalidPipeline {
+                        name: name.clone(),
+                        reason: "a store_unit = \"study\" pipeline runs once per study, so it \
+                                 has no single C-STORE instance. A storage backend with \
+                                 content = \"dicom_part10\" and dicom_to_dicomweb need one. \
+                                 Use store_unit = \"instance\" for this pipeline"
+                            .to_string(),
+                    });
+                }
+            }
+            if uses_dimse_to_jmix && study_endpoints.is_empty() {
+                return Err(ConfigError::InvalidPipeline {
+                    name: name.clone(),
+                    reason: "middleware dimse_to_jmix packages a collected study, so the pipeline \
+                             needs a dicom_scp endpoint with store_unit = \"study\" and \
+                             enable_store = true. See docs/migrations/20261122-dimse-to-jmix-study-collection.md"
+                        .to_string(),
                 });
             }
         }

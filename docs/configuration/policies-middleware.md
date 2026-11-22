@@ -2,7 +2,7 @@
 title: Policies Middleware
 description: How to configure the policies middleware, its evaluation logic, and rule weighting.
 status: active
-updated: 2026-11-08
+updated: 2026-11-22
 type: Configuration
 related:
   - configuration/policies-rules-source.md
@@ -133,7 +133,9 @@ The client IP comes from the envelope's `remote_addr` metadata (then `client_ip`
 - **DCMTK store.** If any endpoint on a port sets `use_dcmtk_store = true`, or sets `persistent_store_scp = true` (which turns `use_dcmtk_store` on by default), DCMTK `storescp` serves the whole port. `storescp` binds every interface and runs no IP check. A config is rejected at load or reload when any pipeline on that port has `ip_allow` or `ip_deny` rules. That includes pipelines on other networks or bind addresses that use the same port. A legacy `dicom_scu` backend with `persistent_store_scp = true` and `incoming_store_port` counts too, but only on a network that has a `dicom_scp` endpoint. Without one, no DIMSE adapter starts and the backend opens no listener. The error names the pipeline and the endpoint or backend that turned DCMTK on. To fix it, set `use_dcmtk_store = false` there, or remove the IP rules. Other rule types do not block DCMTK, but they never run on a DCMTK port either.
 - **Logs.** A rejected peer is logged at `warn` with its address, the pipeline and the reason. If the check itself fails, for example because no config is loaded, the peer is rejected and the failure is logged at `error`.
 
-**C-STORE copies.** On a `dicom_scp` endpoint, the DIMSE adapter writes its copy of a C-STORE instance to disk before the pipeline runs. It removes that copy after the store. A successful store through a pipeline with no backend is the exception: it keeps the copy as the stored instance. The adapter never keeps its own copy of a denied store. Put `policies` before `dimse_to_jmix` in the middleware chain. `dimse_to_jmix` links or copies the instance into its staging folder, and a later denial cannot undo that.
+**C-STORE copies.** On a `dicom_scp` endpoint, the DIMSE adapter writes its copy of a C-STORE instance to disk before the pipeline runs. It removes that copy after the store. A successful store through a pipeline with no backend is the exception: it keeps the copy as the stored instance. The adapter never keeps its own copy of a denied store.
+
+**Study collection.** A `dicom_scp` endpoint with `store_unit = "study"` works differently. It writes each instance into a study folder and answers the C-STORE before any middleware runs. The pipeline, and so `policies`, runs once per study. IP rules still apply to each association when it opens. A study run that `policies` refuses (`AccessDenied`, `RateLimitExceeded`, `MethodDenied` or `ContentTypeDenied`) moves the study straight to `failed/` without a retry, and nothing reaches the backend. A study run never deletes data: an operator handles what is in `failed/`. A 401, 403 or 429 from the backend is not a `policies` refusal, so that run is retried first. Only `policies` should raise these four errors. See [Endpoints](endpoints.md#study-collection-store_unit--study).
 
 **IPv4-mapped addresses.** A dual-stack listener (`bind_address = "::"` with `IPV6_V6ONLY=0`, the default on Linux and macOS) reports an IPv4 client as an IPv4-mapped IPv6 address, such as `::ffff:10.1.2.3`. IP rules and rate limits treat that address as the plain IPv4 address `10.1.2.3`:
 

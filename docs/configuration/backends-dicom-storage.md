@@ -2,7 +2,7 @@
 title: DICOM, Storage, and Echo Backends
 description: Configuration for the DICOM SCU, storage, and echo backends.
 status: active
-updated: 2026-11-08
+updated: 2026-11-22
 type: Configuration
 related:
   - configuration/backends.md
@@ -229,7 +229,7 @@ write_pattern = "{StudyInstanceUID}/{SeriesInstanceUID}/{SOPInstanceUID}.dcm"
 - If the request is cancelled mid-store, a `.partial-` object or an incomplete S3 multipart upload can be left behind. On S3, add a lifecycle rule that removes incomplete multipart uploads and old `.partial-` objects.
 - A middleware that replaces the request body, for example with a changed Part 10 file in `body_b64`, takes effect. The backend then writes the new body and holds it in memory, as over HTTP.
 - Over HTTP, the backend takes the Part 10 file as the request body, or as base64 in `part10_b64` of a JSON body. That path holds the whole instance in memory.
-- `StudyInstanceUID`, `SeriesInstanceUID`, `SOPInstanceUID` and `PatientID` come from the instance. A value that breaks the placeholder rules fails the store. The device then gets status `0xC000` and keeps its copy.
+- `StudyInstanceUID`, `SeriesInstanceUID`, `SOPInstanceUID` and `PatientID` come from the instance. A value that breaks the placeholder rules fails the store. The device then gets status `0x0110` (Processing failure) and keeps its copy.
 - A body with no Part 10 instance fails the write.
 - A resend of the same bytes counts as stored. Different bytes at an existing path fail the write, so a peer cannot replace an archived instance by reusing its UIDs.
 - On the local filesystem the final copy is atomic. On S3 it is a check followed by a copy, because Harmony does not configure S3 conditional copy. Two different instances with the same path that arrive at the same moment can both pass the check, and the second replaces the first.

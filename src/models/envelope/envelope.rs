@@ -107,7 +107,131 @@ pub struct RequestInProcess {
     /// one. Middleware can read it. The executor gives the backend its own
     /// copy, so middleware cannot replace it.
     pub local_instance: Option<LocalInstanceFile>,
+    /// The local folder of a whole C-STORE study, if the DIMSE adapter
+    /// collected one for a `store_unit = "study"` endpoint. Only the study
+    /// run of the DIMSE adapter sets it.
+    pub local_study: Option<LocalStudyFolder>,
 }
+
+/// A study the DIMSE adapter collected from C-STORE instances, ready for one
+/// pipeline run. The adapter makes one for each claimed study of a
+/// `store_unit = "study"` endpoint.
+///
+/// Only code in this crate can create one, and serde never reads or writes
+/// it (ADR 0001). So no request body can point middleware at a folder on
+/// this host. The paths sit inside the adapter's claim folder for the study.
+#[derive(Clone)]
+pub struct LocalStudyFolder {
+    instances: PathBuf,
+    package: PathBuf,
+    /// The claim's run lock. Every copy holds it, so the lock lasts until
+    /// the last copy drops: middleware that packages the study on a blocking
+    /// thread keeps the claim locked even after a shutdown dropped the run.
+    hold: Option<ClaimHold>,
+}
+
+/// A lock that a copy of a `LocalStudyFolder` keeps alive.
+pub(crate) type ClaimHold = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+impl std::fmt::Debug for LocalStudyFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalStudyFolder")
+            .field("instances", &self.instances)
+            .field("package", &self.package)
+            .field("holds_lock", &self.hold.is_some())
+            .finish()
+    }
+}
+
+/// Two folders are equal when they name the same paths. The lock is not
+/// part of the value.
+impl PartialEq for LocalStudyFolder {
+    fn eq(&self, other: &Self) -> bool {
+        self.instances == other.instances && self.package == other.package
+    }
+}
+
+impl Eq for LocalStudyFolder {}
+
+impl LocalStudyFolder {
+    /// Only the DIMSE adapter's study collector calls this, for a claim
+    /// folder it owns. Never build one from a path that came from a request,
+    /// a response or a config value supplied at runtime.
+    pub(crate) fn new(instances: PathBuf, package: PathBuf) -> Self {
+        Self {
+            instances,
+            package,
+            hold: None,
+        }
+    }
+
+    /// Keep `lock` alive for as long as any copy of this folder exists.
+    pub(crate) fn holding(mut self, lock: ClaimHold) -> Self {
+        self.hold = Some(lock);
+        self
+    }
+
+    /// The folder that holds the study's Part 10 instances.
+    pub fn instances_dir(&self) -> &Path {
+        &self.instances
+    }
+
+    /// A folder inside the claim where middleware may build a package for
+    /// the study. It survives a failed run, so a retry can reuse the package.
+    pub fn package_dir(&self) -> &Path {
+        &self.package
+    }
+
+    fn package_record_path(&self) -> PathBuf {
+        self.package.join(STUDY_PACKAGE_FILE)
+    }
+
+    /// The package record that middleware saved in the package folder, if
+    /// any.
+    pub(crate) fn read_package(&self) -> Result<Option<StudyPackage>, String> {
+        match std::fs::read(self.package_record_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("decode the package record: {}", e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read the package record: {}", e)),
+        }
+    }
+
+    /// Save `package` as the package record, with a rename, so a crash never
+    /// leaves half a record.
+    pub(crate) fn write_package(&self, package: &StudyPackage) -> Result<(), String> {
+        let json =
+            serde_json::to_vec(package).map_err(|e| format!("encode the package record: {}", e))?;
+        let path = self.package_record_path();
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, json).map_err(|e| format!("write the package record: {}", e))?;
+        std::fs::rename(&temp, &path).map_err(|e| format!("save the package record: {}", e))
+    }
+
+    /// The ZIP of the study's finished package: built, stored and indexed.
+    /// `jmix_backend` streams this file as the body of a study's Store.
+    /// `None` until a middleware has finished the package.
+    pub fn package_zip(&self) -> Option<PathBuf> {
+        let package = self.read_package().ok()??;
+        let zip = package.zip?;
+        (package.indexed && zip.is_file()).then_some(zip)
+    }
+}
+
+/// The record of a study's package, kept in `LocalStudyFolder::package_dir`.
+/// A failed run keeps the claim, so a retry reads this and reuses the
+/// package instead of building it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StudyPackage {
+    pub(crate) jmix_id: String,
+    pub(crate) study_uid: String,
+    /// Where the ZIP is once the package is in the store.
+    pub(crate) zip: Option<PathBuf>,
+    pub(crate) indexed: bool,
+}
+
+const STUDY_PACKAGE_FILE: &str = "package.json";
 
 /// Details about the backend target that the request will be sent to.
 #[derive(Debug, Serialize, Deserialize, Clone)]

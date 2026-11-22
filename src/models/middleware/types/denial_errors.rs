@@ -10,6 +10,10 @@ pub struct PathDenied(pub String);
 /// Method not allowed error type for middleware
 ///
 /// Returns HTTP 405 Method Not Allowed when a request uses a disallowed HTTP method.
+///
+/// Only the `policies` middleware should raise this. On a DIMSE study run
+/// (`store_unit = "study"`) it moves the study to `failed/` without a retry
+/// (ADR 0002).
 #[derive(Debug, Error)]
 #[error("Method not allowed: {0}")]
 pub struct MethodDenied(pub String);
@@ -17,6 +21,10 @@ pub struct MethodDenied(pub String);
 /// Unsupported media type error for middleware
 ///
 /// Returns HTTP 415 Unsupported Media Type when content-type is not allowed.
+///
+/// Only the `policies` middleware should raise this. On a DIMSE study run
+/// (`store_unit = "study"`) it moves the study to `failed/` without a retry
+/// (ADR 0002).
 #[derive(Debug, Error)]
 #[error("Unsupported media type: {0}")]
 pub struct ContentTypeDenied(pub String);
@@ -24,13 +32,23 @@ pub struct ContentTypeDenied(pub String);
 /// Rate limit exceeded error for middleware
 ///
 /// Returns HTTP 429 Too Many Requests when rate limit is exceeded.
+///
+/// Only the `policies` middleware should raise this. On a DIMSE study run
+/// (`store_unit = "study"`) it moves the study to `failed/` without a retry
+/// (ADR 0002).
 #[derive(Debug, Error)]
 #[error("Rate limit exceeded: {0}")]
 pub struct RateLimitExceeded(pub String);
 
 /// Access forbidden error for middleware
 ///
-/// Returns HTTP 403 Forbidden for IP/CIDR-based access control denials.
+/// Returns HTTP 403 Forbidden. `policies` raises it for the IP allow and
+/// deny rules, for any deny rule other than `rate_limit`, `method` and
+/// `content_type`, and when no allow rule matches.
+///
+/// Only the `policies` middleware should raise this. On a DIMSE study run
+/// (`store_unit = "study"`) it moves the study to `failed/` without a retry
+/// (ADR 0002).
 #[derive(Debug, Error)]
 #[error("Access forbidden: {0}")]
 pub struct AccessDenied(pub String);
