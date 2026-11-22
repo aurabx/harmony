@@ -8,7 +8,7 @@ pub mod types;
 pub use types::auth_error::{AuthFailure, AuthUnavailable};
 pub use types::denial_errors::{
     AccessDenied, ContentTypeDenied, DicomObjectNotFound, MethodDenied, PathDenied,
-    RateLimitExceeded, UpstreamFailure,
+    RateLimitExceeded, TransformTimeout, UpstreamFailure,
 };
 
 use axum::response::Response;

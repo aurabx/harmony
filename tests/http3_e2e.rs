@@ -633,3 +633,121 @@ async fn test_http3_reload_applies_policy_change() {
         "after reload, 127.0.0.1 should fail the 10.0.0.0/8 allowlist"
     );
 }
+
+/// POST over HTTP/3 and return only the status. `content_length` sets the
+/// header when given. Send errors are ignored: the server may answer 413 and
+/// ask the client to stop before the whole body is sent.
+async fn http3_post_status(
+    client_config: quinn::ClientConfig,
+    addr: SocketAddr,
+    path: &str,
+    body: &[u8],
+    content_length: Option<usize>,
+) -> anyhow::Result<u16> {
+    use bytes::Bytes;
+    use http::{Method, Request, Version};
+
+    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
+    endpoint.set_default_client_config(client_config);
+    let connection = endpoint.connect(addr, "localhost")?.await?;
+    let (mut driver, mut send_request) =
+        h3::client::new(h3_quinn::Connection::new(connection)).await?;
+    let driver_handle = tokio::spawn(async move {
+        let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://localhost{}", path))
+        .version(Version::HTTP_3)
+        .header("content-type", "application/octet-stream");
+    if let Some(len) = content_length {
+        builder = builder.header("content-length", len.to_string());
+    }
+    let mut stream = send_request.send_request(builder.body(())?).await?;
+    if stream.send_data(Bytes::copy_from_slice(body)).await.is_ok() {
+        let _ = stream.finish().await;
+    }
+    let status = stream.recv_response().await?.status().as_u16();
+
+    drop(send_request);
+    driver_handle.abort();
+    endpoint.wait_idle().await;
+    Ok(status)
+}
+
+/// Global limit 2048; `/big` has its own 8192 limit. Linear: AURA-2664.
+const H3_BODY_LIMIT_TOML: &str = r#"
+[proxy.content_limits]
+max_body_size = 2048
+
+[pipelines.big_pipeline]
+networks = ["test"]
+endpoints = ["big_endpoint"]
+backends = ["echo_backend"]
+middleware = []
+
+[endpoints.big_endpoint]
+service = "http"
+max_body_size = 8192
+[endpoints.big_endpoint.options]
+path_prefix = "/big"
+"#;
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_http3_enforces_max_body_size() {
+    install_crypto_provider();
+    let (cert_pem, key_pem) = generate_self_signed_cert();
+    let temp_dir = TempDir::new().unwrap();
+    let cert_path = temp_dir.path().join("cert.pem");
+    let key_path = temp_dir.path().join("key.pem");
+    fs::write(&cert_path, &cert_pem).unwrap();
+    fs::write(&key_path, &key_pem).unwrap();
+
+    let http_port = 19086;
+    let http3_port = 19449;
+    let config_path = create_http3_test_config_with_middleware(
+        &temp_dir,
+        http_port,
+        http3_port,
+        cert_path.to_str().unwrap(),
+        key_path.to_str().unwrap(),
+        "",
+        H3_BODY_LIMIT_TOML,
+    );
+    let config_arc = Arc::new(Config::from_args(Cli::new(config_path)));
+    assert_eq!(config_arc.proxy.content_limits.max_body_size, 2048);
+    harmony::globals::set_config(config_arc.clone());
+
+    let registry = Arc::new(AdapterRegistry::new());
+    registry
+        .start_network("test".to_string(), config_arc.clone())
+        .await
+        .expect("failed to start network");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let addr: SocketAddr = format!("127.0.0.1:{}", http3_port).parse().unwrap();
+    let client = || build_client_config(&cert_pem);
+    let at_limit = http3_post_status(client(), addr, "/api/x", &[b'a'; 2048], None).await;
+    let over_no_length = http3_post_status(client(), addr, "/api/x", &[b'a'; 4096], None).await;
+    let over_declared =
+        http3_post_status(client(), addr, "/api/x", &[b'a'; 4096], Some(4096)).await;
+    let big_override = http3_post_status(client(), addr, "/big/x", &[b'a'; 4096], None).await;
+    // The declared length alone must trigger 413: the body sent is small.
+    let declared_only = http3_post_status(client(), addr, "/api/x", &[b'a'; 100], Some(4096)).await;
+    // A body sent to an unknown path is not read, and the 404 still arrives.
+    let unknown_path = http3_post_status(client(), addr, "/nowhere", &[b'a'; 4096], None).await;
+
+    registry.stop_all().await.ok();
+
+    assert_eq!(at_limit.expect("at-limit request failed"), 200);
+    assert_eq!(over_no_length.expect("over-limit request failed"), 413);
+    assert_eq!(
+        over_declared.expect("declared over-limit request failed"),
+        413
+    );
+    assert_eq!(big_override.expect("override request failed"), 200);
+    assert_eq!(declared_only.expect("declared-length request failed"), 413);
+    assert_eq!(unknown_path.expect("unknown-path request failed"), 404);
+}

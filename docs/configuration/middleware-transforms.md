@@ -2,7 +2,7 @@
 title: Transform Middleware
 description: Reference for middleware that transforms or converts request and response data.
 status: active
-updated: 2026-11-08
+updated: 2026-11-22
 type: Configuration
 related:
   - configuration/middleware.md
@@ -19,9 +19,26 @@ Applies JSON-to-JSON transformations using JOLT specifications. Supports configu
 
 The transform works on JSON bodies only. A response with a text body, such as `text/html`, `text/plain` or `application/xml`, passes through unchanged. So does a body that is not valid JSON, even when its `Content-Type` says JSON. Do not rely on a response `transform` to remove data from a non-JSON response.
 
+Harmony keeps a parsed copy of each spec file. This also applies to `metadata_transform`. Before each use, Harmony checks the file's modified time and size. It reads the file again only when one of them has changed. So an edited spec applies on the next request, with no reload. A failed read or parse is not kept, so a fixed spec applies on the next request too.
+
 **Do not copy client data into `target_details.base_url`.** This applies to `transform` and `metadata_transform`. Harmony sends the target credential to whatever `base_url` holds, so a client that controls any part of it can receive that credential. No check in Harmony can tell a bad host from a good one. Use fixed values for `base_url`.
 
 Client data in `target_details.uri` is safer, but it can still reach any path on the upstream. Harmony treats `uri` as a path on `base_url`, so it adds a leading `/` when one is missing. Harmony fails the request with an error, which the client sees as 502, when the path of `uri` holds a `.` or `..` segment. The check also covers percent-encoded forms such as `%2e%2e`, forms the URL parser would turn into a dot segment, and forms some upstreams resolve, such as `..%2f` and `..;/`. It does not limit the other paths on that host, so check client values in your own spec or with `path_filter`.
+
+**Time limit and concurrency.** This applies to `transform` and `metadata_transform`. Each transform runs on a background thread, so a slow spec cannot stall other requests. Two limits apply:
+
+- `timeout_ms` (integer, optional, default `10000`): the time limit for one transform, in milliseconds. It includes any wait for a free slot. It must be an integer from 1 to 300000 (5 minutes), or the config is rejected.
+- The number of transforms running at once is capped at one less than the number of CPUs, and at least one, across all transform middleware in the process. The spare core keeps other routes and the management API responsive while every slot is busy. Up to four requests per slot may wait for one. A request that finds the queue full is turned away at once. Neither cap is configurable.
+
+A request whose transform runs out of time, or is turned away, always fails, whatever `fail_on_error` says. HTTP clients get 503. DIMSE clients get 0xA701, or 0xA700 for a C-FIND.
+
+A timed-out transform cannot be stopped. It keeps its slot until it finishes, so a burst of slow requests makes later transforms wait and then time out. That is intended: it keeps CPU use bounded instead of letting slow work pile up.
+
+```toml
+[middleware.my_transform.options]
+spec_path = "my_spec.json"
+timeout_ms = 5000
+```
 
 **Cloud Integration**: When configurations are sourced from Runbeam Cloud, transform specifications (JOLT files) are automatically downloaded before the configuration is applied. The gateway:
 - Extracts transform IDs from middleware `spec_path` fields
@@ -39,7 +56,8 @@ Applies JOLT transformations to request metadata (the HashMap&lt;String, String&
 Config keys:
 - `spec_path` (string, required): Path to JOLT specification file
 - `apply` (string, optional): When to apply - "left", "right", or "both" (default: "left")
-- `fail_on_error` (bool, optional): Whether to fail request on transform errors (default: true)
+- `fail_on_error` (bool, optional): Whether to fail request on transform errors (default: true). A timeout always fails the request.
+- `timeout_ms` (integer, optional): Time limit for one transform in milliseconds (default: 10000). See the time limit section under Transform (JOLT).
 
 Example:
 ```toml
@@ -163,55 +181,78 @@ This middleware enables DICOMweb endpoints to communicate with traditional DICOM
 
 ## DICOM Flatten
 
-Flattens DICOM JSON structures for simplified processing, converting between standard DICOM JSON format (Part 18) and flat key-value pairs. Useful for downstream systems that require simplified DICOM data representation.
+Flattens standard DICOM JSON (PS3.18 `{vr, Value}` form) into simple tag-to-value pairs. Use it when a downstream transform or system wants plain values instead of the DICOM JSON structure. To convert back, use [DICOM Unflatten](#dicom-unflatten).
 
 ### Configuration
 
 Config keys:
-- `apply` (string, optional): When to apply - "left" (flatten requests), "right" (unflatten responses), or "both" (default)
+- `apply` (string, optional): which side to flatten. One of:
+  - `"left"`: flatten the request on its way to the backend.
+  - `"right"`: flatten the response on its way back to the client.
+  - `"both"` (default): flatten both.
+
+`apply` is case-insensitive. Any other value, or any other option key, rejects the config at load time.
 
 ### Example
 
 ```toml
-[middleware.dicom_flatten_example]
+[middleware.flatten_store]
 type = "dicom_flatten"
-[middleware.dicom_flatten_example.options]
-apply = "both"  # Flatten on request, unflatten on response
+[middleware.flatten_store.options]
+apply = "left"  # Flatten the incoming C-STORE dataset only
 ```
 
 ### Behavior
 
-**Flatten (left side):**
-- Converts standard DICOM JSON with `{vr, Value}` structure to simple key-value pairs
-- Tag ID → scalar value or nested structure for sequences
-- Person Name (PN) VR: Extracts "Alphabetic" field
-- Preserves VR metadata internally for reconstruction
-- Example: `{"00100020": {"vr": "LO", "Value": ["PID123"]}}` → `{"00100020": "PID123"}`
+**Request side (`left`):**
+- Flattens the `dataset` field (C-STORE) or, if there is none, the `identifier` field (C-FIND and similar).
+- Writes the result to both `original_data` and `normalized_data`, so the backend receives the flattened body.
+- Leaves the request unchanged if neither field is present or flattening fails.
 
-**Unflatten (right side):**
-- Reconstructs standard DICOM JSON from flattened form
-- Uses preserved VR metadata to restore proper structure
-- Recreates sequences (SQ) from nested arrays
-- Restores Person Name structure with Alphabetic field
-- Example: `{"00100020": "PID123"}` → `{"00100020": {"vr": "LO", "Value": ["PID123"]}}`
+**Response side (`right`):**
+- Flattens each item of a `matches` array, or the whole body if there is no `matches` array.
+- Leaves the response unchanged if the body is not a JSON object.
+- A JSON object body is always flattened, even if it is not DICOM JSON. Fields whose values are not objects are dropped, so `{"status": "ok"}` becomes `{}`. Use `apply = "left"` when the backend returns plain JSON.
 
-**Supported VR types:**
-- Scalars: LO, UI, SH, DA, TM, DT, PN (with special handling)
-- Sequences (SQ): Recursive flattening of nested items
-- Multi-valued: Arrays preserved as-is
-- Empty values: Handled as return keys
+**Flattening rules:**
+- Tag ID maps to a scalar value, or to an array for multi-valued attributes.
+- Person Name (PN): keeps the `Alphabetic` component.
+- Sequences (SQ): each item is flattened recursively.
+- An empty `Value` array becomes an empty string. A missing `Value` becomes `null`.
+- VRs that the standard dictionary cannot supply (private or unknown tags) are kept in a `__vr_metadata__` field so unflatten can rebuild them.
+- Example: `{"00100020": {"vr": "LO", "Value": ["PID123"]}}` becomes `{"00100020": "PID123"}`.
 
-**Snapshot preservation:**
-- Original data snapshot stored before transformation
-- Enables inspection of pre-transformation state
-- Compatible with debugging and log dump middleware
+**Snapshot preservation:** before the first change, the original `normalized_data` is copied to `normalized_snapshot`.
 
 ### Use Cases
 
-- Simplify DICOM data for frontend/API consumption
-- Bridge DICOM backends with systems expecting flat structures
-- Round-trip transformations: flatten for processing, unflatten for DICOM compliance
-- DICOM data export to simplified formats
+- Simplify DICOM data for frontend or API consumption.
+- Feed DICOM datasets to a JOLT transform with simple paths.
+- Round trips: flatten for processing, then unflatten for DICOM compliance.
+
+## DICOM Unflatten
+
+Rebuilds standard DICOM JSON from the flat form that [DICOM Flatten](#dicom-flatten) produces. VRs come from the standard dictionary, with `__vr_metadata__` as the fallback for private or unknown tags.
+
+### Configuration
+
+Config keys:
+- `apply` (string, optional): `"left"` or `"both"` (default). Both values unflatten the request on its way to the backend. Unflatten does not change responses, so `"right"` is rejected at config load.
+
+Any other option key rejects the config at load time.
+
+### Example
+
+```toml
+[middleware.unflatten_request]
+type = "dicom_unflatten"
+```
+
+### Behavior
+
+- Converts the whole request `normalized_data` and writes it to both `original_data` and `normalized_data`.
+- Fails the request if the body cannot be unflattened.
+- Example: `{"00100020": "PID123"}` becomes `{"00100020": {"vr": "LO", "Value": ["PID123"]}}`.
 
 ## JSON Extractor
 

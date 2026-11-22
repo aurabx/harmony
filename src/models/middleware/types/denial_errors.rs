@@ -83,3 +83,13 @@ pub struct UpstreamFailure {
 #[derive(Debug, Error)]
 #[error("No DICOM object found: {0}")]
 pub struct DicomObjectNotFound(pub String);
+
+/// Transform timeout error for middleware
+///
+/// A JOLT transform did not get a free slot, or did not finish, within its
+/// `timeout_ms`. The proxy is shedding load, so the HTTP adapters answer
+/// with 503 Service Unavailable. The request always fails, whatever
+/// `fail_on_error` says.
+#[derive(Debug, Error)]
+#[error("Transform timed out: {0}")]
+pub struct TransformTimeout(pub String);

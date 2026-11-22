@@ -25,6 +25,24 @@ The endpoint configuration specifies:
 - Service-specific options (e.g., `path_prefix` for HTTP endpoints, `local_aet` for DICOM)
 - How the service should construct request/response envelopes
 
+## Request Body Size Limit
+
+Every HTTP/1.1, HTTP/2 and HTTP/3 request body is read into memory before the pipeline runs. `proxy.content_limits.max_body_size` caps it, with a default of 10 MB (10,485,760 bytes). A request over the limit gets 413 Payload Too Large. Harmony rejects it on the declared `Content-Length` when there is one, and stops reading a chunked body as soon as it passes the limit.
+
+An endpoint can set its own `max_body_size` in bytes. It replaces the global value for that endpoint only. Use it on endpoints that take large uploads, such as DICOMweb STOW-RS or JMIX:
+
+```toml
+[endpoints.dicomweb_in]
+service = "dicomweb"
+max_body_size = 1073741824  # 1 GiB for this endpoint only
+[endpoints.dicomweb_in.options]
+path_prefix = "/dicomweb"
+```
+
+The value must be at least 1024. A smaller value, globally or on an endpoint, fails config load. Both values reload with zero downtime.
+
+Each buffered body costs several times its size in memory while the pipeline runs. Raise the limit only on the endpoints that need it.
+
 ## Connection Configuration
 
 Endpoints can define connection details directly or reference a shared **Peer**.

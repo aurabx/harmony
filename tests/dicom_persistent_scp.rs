@@ -91,6 +91,7 @@ fn create_test_config_with_endpoints(endpoints: Vec<(&str, &str, serde_json::Val
                 peer_ref: None,
                 connection: None,
                 authentication: None,
+                max_body_size: None,
                 options: Some(
                     options
                         .as_object()

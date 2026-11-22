@@ -1,4 +1,5 @@
 use super::config::Config;
+use super::proxy_config::ProxyConfig;
 use crate::adapters::registry::AdapterRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -173,6 +174,11 @@ fn classify_tables(old: &Config, new: &Config, diff: &mut ConfigDiff) {
         ("targets", *targets != old.targets),
         ("peers", *peers != old.peers),
         ("management", *management != old.management),
+        // Each request reads the body limit from the live config.
+        (
+            "proxy.content_limits.max_body_size",
+            proxy.content_limits.max_body_size != old.proxy.content_limits.max_body_size,
+        ),
     ];
     diff.zero_downtime_changes.extend(
         zero_downtime
@@ -201,7 +207,10 @@ fn classify_tables(old: &Config, new: &Config, diff: &mut ConfigDiff) {
         ("logging", *logging != old.logging),
         ("storage", *storage != old.storage),
         ("provider", *provider != old.provider),
-        ("proxy", *proxy != old.proxy),
+        (
+            "proxy",
+            without_live_proxy_fields(proxy) != without_live_proxy_fields(&old.proxy),
+        ),
         ("runbeam", *runbeam != old.runbeam),
         ("services", *services != old.services),
         (
@@ -216,6 +225,14 @@ fn classify_tables(old: &Config, new: &Config, diff: &mut ConfigDiff) {
             .filter(|(_, changed)| *changed)
             .map(|(name, _)| name.to_string()),
     );
+}
+
+/// `proxy` with the fields that apply live masked out, so a change to only
+/// those fields is not reported as needing a process restart.
+fn without_live_proxy_fields(proxy: &ProxyConfig) -> ProxyConfig {
+    let mut masked = proxy.clone();
+    masked.content_limits.max_body_size = 0;
+    masked
 }
 
 #[cfg(test)]
@@ -245,6 +262,38 @@ mod tests {
         assert!(diff.has_changes());
         assert!(!diff.requires_adapter_restart());
         assert_eq!(diff.process_restart_required, vec!["logging".to_string()]);
+        assert!(diff.zero_downtime_changes.is_empty());
+    }
+
+    /// The body size limit is read per request, so changing it alone applies
+    /// live and needs no restart. Linear: AURA-2664.
+    #[test]
+    fn test_max_body_size_change_is_zero_downtime() {
+        let old_config = Config::default();
+        let mut new_config = Config::default();
+        new_config.proxy.content_limits.max_body_size = 20 * 1024 * 1024;
+
+        let diff = compute_diff(&old_config, &new_config);
+
+        assert!(diff.has_changes());
+        assert!(!diff.requires_adapter_restart());
+        assert!(diff.process_restart_required.is_empty());
+        assert_eq!(
+            diff.zero_downtime_changes,
+            vec!["proxy.content_limits.max_body_size".to_string()]
+        );
+    }
+
+    /// Other `proxy` fields are still read at startup.
+    #[test]
+    fn test_other_proxy_change_still_requires_restart() {
+        let old_config = Config::default();
+        let mut new_config = Config::default();
+        new_config.proxy.jwks_cache_duration_hours = 12;
+
+        let diff = compute_diff(&old_config, &new_config);
+
+        assert_eq!(diff.process_restart_required, vec!["proxy".to_string()]);
         assert!(diff.zero_downtime_changes.is_empty());
     }
 

@@ -2,7 +2,7 @@
 title: Configuration Schemas
 description: The harmony-dsl schemas that validate mesh, config, pipeline, and remote-ingress files.
 status: active
-updated: 2026-10-14
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -72,7 +72,7 @@ Special case: The `local` provider is implicit and doesn't require `[provider.lo
 
 All fields under `[proxy.content_limits]`:
 
-- `max_body_size` (integer, default: 10485760, min: 1024): Max request body in bytes
+- `max_body_size` (integer, default: 10485760, min: 1024): Max request body in bytes. Enforced on HTTP/1.1, HTTP/2 and HTTP/3 ingress; over the limit gets 413. An endpoint's `max_body_size` overrides it. See [endpoints.md](endpoints.md#request-body-size-limit).
 - `max_csv_rows` (integer, default: 10000, min: 1): Max CSV rows to parse
 - `max_xml_depth` (integer, default: 100, range: 1-1000): Max XML nesting depth
 - `max_multipart_files` (integer, default: 10, min: 1): Max files per multipart request

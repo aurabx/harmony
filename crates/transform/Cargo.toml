@@ -4,11 +4,13 @@ version = "0.12.0"
 edition = "2021"
 
 [dependencies]
-harmony-jolt = "0.10.1"
+harmony-jolt = "0.11.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

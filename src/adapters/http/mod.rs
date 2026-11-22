@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::response::Response;
+use body_limit::BodyReadError;
 use http::StatusCode;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -15,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub mod body_limit;
 pub mod common;
 pub mod content_type;
 pub mod router;
@@ -91,16 +93,18 @@ impl HttpAdapter {
     /// `into_make_service_with_connect_info::<SocketAddr>()`. When it is
     /// missing, the resulting envelope has no `remote_addr` metadata and
     /// downstream IP-based rules skip.
+    ///
+    /// The body is read up to `max_body_size` bytes. A larger body, or a
+    /// larger declared `Content-Length`, fails with
+    /// [`BodyReadError::TooLarge`] and the rest of it is not read.
     pub async fn http_request_to_protocol_ctx(
         req: &mut Request,
         options: &HashMap<String, serde_json::Value>,
-    ) -> Result<ProtocolCtx, Error> {
-        // Read body bytes from the Axum request
-        let body_bytes =
-            axum::body::to_bytes(std::mem::replace(req.body_mut(), Body::empty()), usize::MAX)
-                .await
-                .map_err(|_| Error::from("Failed to read request body"))?
-                .to_vec();
+        max_body_size: usize,
+    ) -> Result<ProtocolCtx, BodyReadError> {
+        body_limit::check_declared_length(req.headers(), max_body_size)?;
+        let body = std::mem::replace(req.body_mut(), Body::empty());
+        let body_bytes = body_limit::read_body_limited(body, max_body_size).await?;
 
         // Get path prefix from options
         let path_prefix = common::get_path_prefix(options);
@@ -380,7 +384,7 @@ mod adapter_tests {
         req.extensions_mut().insert(ConnectInfo(peer));
 
         let options: HashMap<String, serde_json::Value> = HashMap::new();
-        let ctx = HttpAdapter::http_request_to_protocol_ctx(&mut req, &options)
+        let ctx = HttpAdapter::http_request_to_protocol_ctx(&mut req, &options, 1024 * 1024)
             .await
             .expect("build ctx");
 
@@ -405,7 +409,7 @@ mod adapter_tests {
 
         async fn handler(mut req: axum::extract::Request) -> String {
             let options: HashMap<String, serde_json::Value> = HashMap::new();
-            let ctx = HttpAdapter::http_request_to_protocol_ctx(&mut req, &options)
+            let ctx = HttpAdapter::http_request_to_protocol_ctx(&mut req, &options, 1024 * 1024)
                 .await
                 .expect("build ctx");
 

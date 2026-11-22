@@ -71,6 +71,7 @@ fn http_endpoint() -> Endpoint {
         peer_ref: None,
         connection: None,
         authentication: None,
+        max_body_size: None,
     }
 }
 
