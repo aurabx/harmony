@@ -94,7 +94,7 @@ path_prefix = "/api"          # the backend sends to <path_prefix>/jmix
 
 - The outgoing middleware chain and the store checks now run for each study upload.
 - A failed upload is retried up to `study_max_attempts` times, then kept in `failed/`. It used to be logged and dropped.
-- An access denial (`AccessDenied`) by the local `policies` middleware deletes the study without a retry. A `policies` rate limit, method or content-type refusal is retried. A 401, 403 or 429 from the upstream is retried like any other failure, then kept in `failed/`.
+- A study run never deletes data. A refusal by the local `policies` middleware moves the study straight to `failed/`. Any other failure, including a 401, 403 or 429 from the upstream, is retried, then kept in `failed/`. An operator handles what is in `failed/`.
 - `jmix_backend` streams the ZIP and waits up to 300 seconds for a POST. Set `timeout_secs` on the backend to change it.
 - A study is now keyed by peer as well as StudyInstanceUID. Two senders of one study give two uploads.
 - Policies now run once per study, not once per instance.
