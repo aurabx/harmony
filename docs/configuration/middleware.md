@@ -95,6 +95,7 @@ Behavior:
 - Validates `iss` and `aud` when configured
 - Any verification error returns HTTP 401 Unauthorized
 - Startup safety: config validation rejects the instance with `InvalidMiddleware` when the key material is unusable. This covers RS256 with a missing or invalid `public_key_path`, and HS256 with a missing or empty `hs256_secret`. There is no default secret.
+- Key rotation: Harmony keeps a parsed copy of each RS256 public key. Before each use, it checks the key file's modified time and size, plus its inode and change time on unix. It reads the file again only when one of them has changed. So a rotated key applies on the next request, with no reload. While the key file is missing or does not parse, requests through this middleware fail. A bad key is not kept, so a fixed file applies on the next request too.
 
 Config keys:
 - `public_key_path` (string, required for RS256): Path to RSA public key (PEM)
