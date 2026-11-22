@@ -2,26 +2,31 @@
 //! `store_unit = "study"` (ADR 0002).
 //!
 //! Each C-STORE writes its instance into a per-study folder on disk and is
-//! answered once the file is there. A sweep task claims a study once no
-//! instance has arrived for the idle time, and runs the endpoint's pipeline
-//! once for the whole study. The pipeline sees the study through
-//! `RequestInProcess::local_study`.
+//! answered once the file is synced. A sweep task claims a study once no
+//! instance has arrived for the idle time, or once the study is older than
+//! its maximum age, and runs the endpoint's pipeline once for the whole
+//! study. The pipeline sees the study through `RequestInProcess::local_study`.
 //!
 //! Layout under `<storage>/dimse-studies/<pipeline>/`:
 //!
 //! ```text
 //! incoming/<uuid>.dcm             the adapter's copy while a C-STORE runs
-//! staging/<study>/study.json      peer metadata and the StudyInstanceUID
-//! staging/<study>/instances/      one <sop>.dcm per instance
+//! staging/<key>/study.json        peer metadata and the StudyInstanceUID
+//! staging/<key>/instances/        one <sop>.dcm per instance
 //! .claimed/<claim>/               a claimed study, with attempts.json
+//! .claimed/<claim>/run.lock       held while the claim runs
 //! .claimed/<claim>/package/       where middleware may build its package
 //! failed/<claim>/                 a study whose runs all failed
+//! done/<uuid>/                    a folder on its way to deletion
 //! ```
 //!
+//! `<key>` is a hash of the StudyInstanceUID, the peer IP and the calling AE
+//! title. Two peers that send the same study get separate studies, and no
+//! folder name holds a UID.
+//!
 //! Everything lives on disk, so a restart resumes staged and claimed
-//! studies. A claim is named by a random id. Logs name that id, never a
-//! StudyInstanceUID or a SOP Instance UID, because those identify a
-//! patient's study.
+//! studies. Logs name a claim id or a staging key, never a UID, because a
+//! UID identifies a patient's study.
 
 use crate::models::envelope::envelope::LocalStudyFolder;
 use crate::models::services::types::dicom_scp::StudyCollectionSettings;
@@ -40,10 +45,12 @@ const INCOMING: &str = "incoming";
 const STAGING: &str = "staging";
 const CLAIMED: &str = ".claimed";
 const FAILED: &str = "failed";
+const DONE: &str = "done";
 const INSTANCES: &str = "instances";
 const PACKAGE: &str = "package";
 const STUDY_FILE: &str = "study.json";
 const ATTEMPTS_FILE: &str = "attempts.json";
+const LOCK_FILE: &str = "run.lock";
 
 /// The longest wait between two runs of a failing study.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
@@ -60,8 +67,7 @@ static ACTIVE_ROOTS: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(|| Mutex::new(Has
 
 /// Why a study could not be staged or a collector could not start.
 ///
-/// Messages never hold a UID or a path, because study folder names come
-/// from StudyInstanceUIDs.
+/// Messages never hold a UID or a path.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StudyCollectionError {
     #[error("{0} is not a usable folder name")]
@@ -70,6 +76,8 @@ pub(crate) enum StudyCollectionError {
     ConflictingInstance,
     #[error("the staged instance is not a regular file")]
     NotARegularFile,
+    #[error("the study already holds its limit of {limit} instances")]
+    StudyFull { limit: usize },
     #[error("another collector already uses the study folder of pipeline '{0}'")]
     RootInUse(String),
     #[error("could not {action}: {source}")]
@@ -110,11 +118,25 @@ pub(crate) struct StudyRun {
     pub(crate) local_study: LocalStudyFolder,
 }
 
+/// Why a study run did not deliver the study. It holds no text from the
+/// receiver, so it is always safe to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunFailure {
+    /// A policy refused the study, with this HTTP status. Final: the study
+    /// is deleted and not retried.
+    Denied { status: u16 },
+    /// Any other failure. The study is retried, then kept in `failed/`.
+    Failed {
+        kind: &'static str,
+        status: Option<u16>,
+    },
+}
+
 /// Runs the pipeline for a claimed study. `Ok` means the study reached its
 /// destination and its claim may be removed.
 #[async_trait]
 pub(crate) trait StudyRunner: Send + Sync {
-    async fn run_study(&self, run: StudyRun) -> Result<(), String>;
+    async fn run_study(&self, run: StudyRun) -> Result<(), RunFailure>;
 }
 
 /// What to do with a claim after a failed run.
@@ -124,6 +146,22 @@ enum AfterFailure {
     RetryAt(u64),
     /// Move the claim to `failed/`.
     GiveUp,
+}
+
+/// The instances of a staged study, as one scan saw them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InstanceScan {
+    oldest: SystemTime,
+    newest: SystemTime,
+}
+
+/// What one pass of `claim_idle` did. It names studies by staging key and
+/// claims by claim id, so it is safe to log.
+#[derive(Debug, Default)]
+pub(crate) struct ClaimReport {
+    pub(crate) claimed: Vec<String>,
+    pub(crate) removed_empty: Vec<String>,
+    pub(crate) errors: Vec<(String, StudyCollectionError)>,
 }
 
 /// Whether a study whose newest instance arrived at `newest` has been idle
@@ -186,11 +224,40 @@ pub(crate) fn uid_dir_name(uid: &str, what: &'static str) -> Result<String, Stud
     Ok(name)
 }
 
+/// The staging key of a study from one peer: the first 128 bits of
+/// SHA-256 over the StudyInstanceUID, the peer IP and the calling AE title,
+/// in hex. Each field is length-prefixed, so no two inputs share a key.
+pub(crate) fn staging_key(study_uid: &str, peer_ip: &str, calling_ae: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for field in [study_uid, peer_ip, calling_ae] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.finalize()[..16]
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// The collector root name for `pipeline`, as used under `dimse-studies/`.
+pub(crate) fn root_name(pipeline: &str) -> Result<String, StudyCollectionError> {
+    uid_dir_name(pipeline, "the pipeline name")
+}
+
 /// Collects C-STORE instances per study for one `(pipeline, endpoint)` and
 /// runs the pipeline once per study.
 pub(crate) struct StudyCollector {
     root: PathBuf,
     settings: StudyCollectionSettings,
+    /// C-STOREs in progress, by staging key.
+    in_flight: Mutex<HashMap<String, usize>>,
+    /// Makes the instance-limit check and the link one step.
+    stage_lock: Mutex<()>,
+    /// Runs between creating the study folder and linking the instance, so
+    /// a test can claim the folder at that moment.
+    #[cfg(test)]
+    before_link: Mutex<Option<Box<dyn FnMut(&Path) + Send>>>,
 }
 
 /// Holds a collector root in `ACTIVE_ROOTS` until dropped.
@@ -205,11 +272,84 @@ impl Drop for RootRegistration {
     }
 }
 
+/// Counts one C-STORE in progress for a staging key, until dropped.
+pub(crate) struct InFlightStore {
+    collector: Arc<StudyCollector>,
+    key: String,
+}
+
+impl Drop for InFlightStore {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .collector
+            .in_flight
+            .lock()
+            .expect("in-flight registry poisoned");
+        if let Some(count) = in_flight.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// An exclusive lock on a claim, released when dropped.
+struct ClaimLock {
+    _file: std::fs::File,
+}
+
+/// Try to lock `claim`. `Ok(None)` means another run holds it.
+fn lock_claim(claim: &Path) -> Result<Option<ClaimLock>, StudyCollectionError> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(claim.join(LOCK_FILE))
+        .map_err(io_error("open the claim lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(ClaimLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_error("lock the claim")(e)),
+    }
+}
+
+/// How a claim stands before its run.
+enum Prepared {
+    NotDue,
+    Locked,
+    /// The claim cannot run and moves to `failed/`.
+    Unusable(StudyCollectionError),
+    /// The claim held no instance and was removed.
+    Empty,
+    /// The instances could not be counted. This counts as a failed run.
+    CountFailed(ClaimState, ClaimLock),
+    Ready {
+        state: ClaimState,
+        lock: ClaimLock,
+        record: StudyRecord,
+        instance_count: usize,
+    },
+    /// Locking or saving the attempt failed, so the run is skipped.
+    Skipped(StudyCollectionError),
+}
+
+/// Run `f` on the blocking pool. A panic in `f` is logged and gives `None`.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(value) => Some(value),
+        Err(e) => {
+            tracing::error!("dimse study collection: a filesystem task stopped: {}", e);
+            None
+        }
+    }
+}
+
 impl StudyCollector {
     /// The collector root for `pipeline`: under global storage when set,
     /// otherwise under `./tmp`.
     pub(crate) fn root_for(pipeline: &str) -> Result<PathBuf, StudyCollectionError> {
-        let name = uid_dir_name(pipeline, "the pipeline name")?;
+        let name = root_name(pipeline)?;
         let base = match crate::globals::get_storage() {
             Some(storage) => storage.subpath_str("dimse-studies"),
             None => PathBuf::from("./tmp/dimse-studies"),
@@ -219,7 +359,14 @@ impl StudyCollector {
 
     /// A collector for `root`. Call `prepare` before staging into it.
     pub(crate) fn new(root: PathBuf, settings: StudyCollectionSettings) -> Self {
-        Self { root, settings }
+        Self {
+            root,
+            settings,
+            in_flight: Mutex::new(HashMap::new()),
+            stage_lock: Mutex::new(()),
+            #[cfg(test)]
+            before_link: Mutex::new(None),
+        }
     }
 
     /// Claim `root` for this process, so no other collector sweeps it.
@@ -236,23 +383,33 @@ impl StudyCollector {
         Ok(RootRegistration(self.root.clone()))
     }
 
-    /// Create the collector folders and remove copies left by C-STOREs that
-    /// never finished. Those were never acknowledged, so the sender still
-    /// holds them.
+    /// Create the collector folders and clear what a stopped process left:
+    /// copies from C-STOREs that never finished, which the sender still
+    /// holds, and folders that were on their way to deletion.
     pub(crate) fn prepare(&self) -> Result<(), StudyCollectionError> {
-        for dir in [INCOMING, STAGING, CLAIMED, FAILED] {
+        for dir in [INCOMING, STAGING, CLAIMED, FAILED, DONE] {
             std::fs::create_dir_all(self.root.join(dir))
                 .map_err(io_error("create the study collection folders"))?;
         }
-        let leftovers =
-            std::fs::read_dir(self.incoming_dir()).map_err(io_error("list the incoming folder"))?;
-        for entry in leftovers {
-            let entry = entry.map_err(io_error("list the incoming folder"))?;
-            if let Err(e) = std::fs::remove_file(entry.path()) {
-                tracing::warn!(
-                    "dimse study collection: could not remove an unfinished copy: {}",
-                    e
-                );
+        for (dir, action) in [
+            (INCOMING, "list the incoming folder"),
+            (DONE, "list the done folder"),
+        ] {
+            let leftovers = std::fs::read_dir(self.root.join(dir)).map_err(io_error(action))?;
+            for entry in leftovers {
+                let entry = entry.map_err(io_error(action))?;
+                let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    std::fs::remove_dir_all(entry.path())
+                } else {
+                    std::fs::remove_file(entry.path())
+                };
+                if let Err(e) = removed {
+                    tracing::warn!(
+                        "dimse study collection: could not clear a leftover in {}/: {}",
+                        dir,
+                        e
+                    );
+                }
             }
         }
         Ok(())
@@ -277,23 +434,55 @@ impl StudyCollector {
         self.root.join(FAILED)
     }
 
-    /// Put the instance at `instance` into its study folder.
+    /// Count a C-STORE for `key` as in progress until the guard drops.
+    pub(crate) fn begin_store(self: &Arc<Self>, key: &str) -> InFlightStore {
+        *self
+            .in_flight
+            .lock()
+            .expect("in-flight registry poisoned")
+            .entry(key.to_string())
+            .or_insert(0) += 1;
+        InFlightStore {
+            collector: Arc::clone(self),
+            key: key.to_string(),
+        }
+    }
+
+    fn in_flight(&self, key: &str) -> usize {
+        self.in_flight
+            .lock()
+            .expect("in-flight registry poisoned")
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Delete `dir` by first renaming it into `done/`, so a crash during the
+    /// delete never leaves a half-removed study where a sweep would find it.
+    fn remove_safely(&self, dir: &Path) -> std::io::Result<()> {
+        let parked = self.root.join(DONE).join(uuid::Uuid::new_v4().to_string());
+        std::fs::rename(dir, &parked)?;
+        std::fs::remove_dir_all(&parked)
+    }
+
+    /// Put the instance at `instance` into the study folder for `key`.
     ///
     /// The instance is hard linked into place, so the folder never shows a
-    /// half-written file. A resend with identical bytes counts as stored. A
-    /// different file under the same SOP Instance UID fails, and nothing at
-    /// the destination is followed or replaced. `instance` is left for the
-    /// caller to remove.
+    /// half-written file, then synced with its folder before this returns.
+    /// A resend with identical bytes counts as stored. A different file
+    /// under the same SOP Instance UID fails, and nothing at the destination
+    /// is followed or replaced. A new instance past `max_instances` fails
+    /// with `StudyFull`. `instance` is left for the caller to remove.
     pub(crate) fn stage(
         &self,
         instance: &Path,
+        key: &str,
         study_uid: &str,
         sop_uid: &str,
         peer: HashMap<String, String>,
     ) -> Result<(), StudyCollectionError> {
-        let study_dir = self
-            .staging_dir()
-            .join(uid_dir_name(study_uid, "the StudyInstanceUID")?);
+        uid_dir_name(study_uid, "the StudyInstanceUID")?;
+        let study_dir = self.staging_dir().join(key);
         let file_name = format!("{}.dcm", uid_dir_name(sop_uid, "the SOP Instance UID")?);
         let record = StudyRecord {
             study_instance_uid: study_uid.to_string(),
@@ -324,7 +513,30 @@ impl StudyCollector {
         let instances = study_dir.join(INSTANCES);
         std::fs::create_dir_all(&instances).map_err(io_error("create the study folder"))?;
         self.write_record_if_missing(study_dir, record)?;
-        link_instance(instance, &instances.join(file_name))
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_link
+            .lock()
+            .expect("test hook poisoned")
+            .as_mut()
+        {
+            hook(study_dir);
+        }
+
+        let destination = instances.join(file_name);
+        {
+            let _one_at_a_time = self.stage_lock.lock().expect("stage lock poisoned");
+            let resend = std::fs::symlink_metadata(&destination).is_ok();
+            if !resend && count_instances(&instances)? >= self.settings.max_instances {
+                return Err(StudyCollectionError::StudyFull {
+                    limit: self.settings.max_instances,
+                });
+            }
+            link_instance(instance, &destination)?;
+        }
+        sync_path(&destination, "sync the staged instance")?;
+        sync_path(&instances, "sync the study folder")?;
+        sync_path(study_dir, "sync the study folder")
     }
 
     /// Save `record` as the study's `study.json` unless one exists. The
@@ -350,135 +562,198 @@ impl StudyCollector {
         // The temporary name is unique to this call and no longer needed.
         let _ = std::fs::remove_file(&temp);
         match linked {
-            Ok(()) => Ok(()),
+            Ok(()) => sync_path(&destination, "sync the study record"),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(io_error("save the study record")(e)),
         }
     }
 
-    /// Claim each staged study that has been idle long enough, by renaming
-    /// its folder into `.claimed/`. Returns the new claim ids.
-    pub(crate) fn claim_idle(&self, now: SystemTime) -> Result<Vec<String>, StudyCollectionError> {
-        let mut claimed = Vec::new();
+    /// Claim each staged study that is idle, or older than `max_age`, by
+    /// renaming its folder into `.claimed/`. A study with a C-STORE in
+    /// progress waits, unless it is older than `max_age`. A folder with no
+    /// instance and no C-STORE in progress is removed once it is idle.
+    ///
+    /// A problem with one study is recorded and the others go ahead.
+    pub(crate) fn claim_idle(&self, now: SystemTime) -> Result<ClaimReport, StudyCollectionError> {
+        let mut report = ClaimReport::default();
         let entries =
             std::fs::read_dir(self.staging_dir()).map_err(io_error("list the staging folder"))?;
         for entry in entries {
-            let entry = entry.map_err(io_error("list the staging folder"))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    report
+                        .errors
+                        .push((String::new(), io_error("list the staging folder")(e)));
+                    continue;
+                }
+            };
             // `file_type` does not follow symlinks, so only real folders count.
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            let Some(newest) = newest_instance_time(&entry.path().join(INSTANCES))? else {
-                continue;
-            };
-            if !is_idle(newest, now, self.settings.idle) {
-                continue;
+            let key = entry.file_name().to_string_lossy().to_string();
+            if let Err(e) = self.claim_one(&key, &entry.path(), now, &mut report) {
+                report.errors.push((key, e));
             }
-            let claim_id = uuid::Uuid::new_v4().to_string();
-            let claim = self.claimed_dir().join(&claim_id);
-            match std::fs::rename(entry.path(), &claim) {
-                Ok(()) => {}
-                // Another sweep got there first.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io_error("claim a staged study")(e)),
-            }
-            write_claim_state(&claim, ClaimState::default())?;
-            tracing::info!(
-                "dimse study collection: claimed study as claim {}",
-                claim_id
-            );
-            claimed.push(claim_id);
         }
-        Ok(claimed)
+        Ok(report)
     }
 
-    /// Run every claimed study that is due, one at a time.
-    pub(crate) async fn run_due(&self, runner: &dyn StudyRunner, now: SystemTime) {
-        let entries = match std::fs::read_dir(self.claimed_dir()) {
-            Ok(entries) => entries,
-            Err(e) => {
-                tracing::error!(
-                    "dimse study collection: could not list claimed studies: {}",
-                    e
-                );
-                return;
+    fn claim_one(
+        &self,
+        key: &str,
+        study_dir: &Path,
+        now: SystemTime,
+        report: &mut ClaimReport,
+    ) -> Result<(), StudyCollectionError> {
+        let in_flight = self.in_flight(key);
+        let Some(scan) = scan_instances(&study_dir.join(INSTANCES))? else {
+            let modified = std::fs::metadata(study_dir)
+                .and_then(|m| m.modified())
+                .map_err(io_error("read a study folder's modification time"))?;
+            if in_flight == 0 && is_idle(modified, now, self.settings.idle) {
+                self.remove_safely(study_dir)
+                    .map_err(io_error("remove an empty study folder"))?;
+                report.removed_empty.push(key.to_string());
             }
+            return Ok(());
         };
+        let too_old = is_idle(scan.oldest, now, self.settings.max_age);
+        if !too_old && (in_flight > 0 || !is_idle(scan.newest, now, self.settings.idle)) {
+            return Ok(());
+        }
+        let claim_id = uuid::Uuid::new_v4().to_string();
+        let claim = self.claimed_dir().join(&claim_id);
+        match std::fs::rename(study_dir, &claim) {
+            Ok(()) => {}
+            // Another sweep got there first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_error("claim a staged study")(e)),
+        }
+        write_claim_state(&claim, ClaimState::default())?;
+        report.claimed.push(claim_id);
+        Ok(())
+    }
+
+    fn list_claims(&self) -> Result<Vec<String>, StudyCollectionError> {
+        let entries =
+            std::fs::read_dir(self.claimed_dir()).map_err(io_error("list claimed studies"))?;
         let mut claims: Vec<String> = entries
             .filter_map(|entry| entry.ok())
             .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
         claims.sort();
-        for claim_id in claims {
-            self.attempt(&claim_id, runner, now).await;
-        }
+        Ok(claims)
     }
 
-    /// Run one claimed study if it is due, then remove, keep or fail it.
-    async fn attempt(&self, claim_id: &str, runner: &dyn StudyRunner, now: SystemTime) {
+    /// Everything before a claim's run, on the blocking pool.
+    fn prepare_attempt(&self, claim_id: &str, now_ms: u64) -> Prepared {
         let claim = self.claimed_dir().join(claim_id);
-        let now_ms = millis_since_epoch(now);
+        let lock = match lock_claim(&claim) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Prepared::Locked,
+            Err(e) => return Prepared::Skipped(e),
+        };
         let mut state = match read_claim_state(&claim) {
             Ok(state) => state,
-            Err(e) => {
-                tracing::error!(
-                    "dimse study collection: claim {} has an unreadable attempts file: {}",
-                    claim_id,
-                    e
-                );
-                self.move_to_failed(claim_id);
-                return;
-            }
+            Err(e) => return Prepared::Unusable(e),
         };
         if !is_due(state, now_ms) {
-            return;
+            return Prepared::NotDue;
         }
         let record = match read_record(&claim) {
             Ok(record) => record,
-            Err(e) => {
-                tracing::error!(
-                    "dimse study collection: claim {} has no usable study record: {}",
-                    claim_id,
-                    e
-                );
-                self.move_to_failed(claim_id);
-                return;
-            }
+            Err(e) => return Prepared::Unusable(e),
         };
         let instance_count = match count_instances(&claim.join(INSTANCES)) {
             Ok(count) => count,
-            Err(e) => {
-                tracing::error!(
-                    "dimse study collection: could not list the instances of claim {}: {}",
-                    claim_id,
-                    e
+            Err(_) => return Prepared::CountFailed(state, lock),
+        };
+        if instance_count == 0 {
+            return match self.remove_safely(&claim) {
+                Ok(()) => Prepared::Empty,
+                Err(e) => Prepared::Skipped(io_error("remove an empty claim")(e)),
+            };
+        }
+        // Counted before the run, so a crash during the run still uses up
+        // an attempt. A run stopped by shutdown gives it back.
+        state.attempts += 1;
+        if let Err(e) = write_claim_state(&claim, state) {
+            return Prepared::Skipped(e);
+        }
+        Prepared::Ready {
+            state,
+            lock,
+            record,
+            instance_count,
+        }
+    }
+
+    /// Run one claimed study if it is due and free, then remove, keep or
+    /// fail it.
+    async fn attempt(
+        self: &Arc<Self>,
+        claim_id: &str,
+        runner: &dyn StudyRunner,
+        now: SystemTime,
+        cancel: &CancellationToken,
+    ) {
+        let now_ms = millis_since_epoch(now);
+        let this = Arc::clone(self);
+        let id = claim_id.to_string();
+        let Some(prepared) = blocking(move || this.prepare_attempt(&id, now_ms)).await else {
+            return;
+        };
+        let (state, lock, record, instance_count) = match prepared {
+            Prepared::NotDue => return,
+            Prepared::Locked => {
+                tracing::debug!(
+                    "dimse study collection: claim {} is running elsewhere; skipped",
+                    claim_id
                 );
                 return;
             }
+            Prepared::Skipped(e) => {
+                tracing::error!("dimse study collection: claim {} skipped: {}", claim_id, e);
+                return;
+            }
+            Prepared::Unusable(e) => {
+                tracing::error!(
+                    "dimse study collection: claim {} cannot run ({}); moving it to failed/",
+                    claim_id,
+                    e
+                );
+                self.move_to_failed(claim_id).await;
+                return;
+            }
+            Prepared::Empty => {
+                tracing::warn!(
+                    "dimse study collection: claim {} held no instance; removed",
+                    claim_id
+                );
+                return;
+            }
+            Prepared::CountFailed(mut state, lock) => {
+                state.attempts += 1;
+                let failure = RunFailure::Failed {
+                    kind: "list instances",
+                    status: None,
+                };
+                self.record_failure(claim_id, state, now_ms, failure).await;
+                drop(lock);
+                return;
+            }
+            Prepared::Ready {
+                state,
+                lock,
+                record,
+                instance_count,
+            } => (state, lock, record, instance_count),
         };
-        if instance_count == 0 {
-            // A study record whose first instance never arrived holds no data.
-            tracing::warn!(
-                "dimse study collection: claim {} holds no instance; removing it",
-                claim_id
-            );
-            remove_claim(&claim, claim_id);
-            return;
-        }
 
-        // Counted before the run, so a crash during the run still uses up
-        // an attempt.
-        state.attempts += 1;
-        if let Err(e) = write_claim_state(&claim, state) {
-            tracing::error!(
-                "dimse study collection: could not save the attempts of claim {}: {}",
-                claim_id,
-                e
-            );
-            return;
-        }
-
+        let claim = self.claimed_dir().join(claim_id);
         let mut meta = record.peer;
         meta.insert("StudyInstanceUID".to_string(), record.study_instance_uid);
         let run = StudyRun {
@@ -487,39 +762,92 @@ impl StudyCollector {
             instance_count,
             local_study: LocalStudyFolder::new(claim.join(INSTANCES), claim.join(PACKAGE)),
         };
-        match runner.run_study(run).await {
-            Ok(()) => {
+        let outcome = tokio::select! {
+            outcome = runner.run_study(run) => Some(outcome),
+            _ = cancel.cancelled() => None,
+        };
+        match outcome {
+            None => self.give_back_attempt(claim_id, state).await,
+            Some(Ok(())) => {
                 tracing::info!(
                     "dimse study collection: claim {} ({} instance(s)) completed",
                     claim_id,
                     instance_count
                 );
-                remove_claim(&claim, claim_id);
+                self.remove_claim(claim_id).await;
             }
-            Err(reason) => self.record_failure(claim_id, &claim, state, now_ms, &reason),
+            Some(Err(RunFailure::Denied { status })) => {
+                tracing::warn!(
+                    "dimse study collection: claim {} was denied by policy (status {}); \
+                     deleting it without a retry",
+                    claim_id,
+                    status
+                );
+                self.remove_claim(claim_id).await;
+            }
+            Some(Err(failure)) => self.record_failure(claim_id, state, now_ms, failure).await,
+        }
+        drop(lock);
+    }
+
+    /// A run stopped by shutdown does not count as an attempt.
+    async fn give_back_attempt(self: &Arc<Self>, claim_id: &str, mut state: ClaimState) {
+        state.attempts = state.attempts.saturating_sub(1);
+        let claim = self.claimed_dir().join(claim_id);
+        if let Some(Err(e)) = blocking(move || write_claim_state(&claim, state)).await {
+            tracing::error!(
+                "dimse study collection: could not give back the attempt of claim {}: {}",
+                claim_id,
+                e
+            );
+        }
+        tracing::info!(
+            "dimse study collection: claim {} stopped by shutdown; it runs again after a restart",
+            claim_id
+        );
+    }
+
+    async fn remove_claim(self: &Arc<Self>, claim_id: &str) {
+        let this = Arc::clone(self);
+        let claim = self.claimed_dir().join(claim_id);
+        if let Some(Err(e)) = blocking(move || this.remove_safely(&claim)).await {
+            tracing::warn!(
+                "dimse study collection: could not remove claim {}: {}",
+                claim_id,
+                e
+            );
         }
     }
 
-    fn record_failure(
-        &self,
+    /// Keep a failed claim for a retry, or move it to `failed/` once it has
+    /// used its attempts. Logs only the failure kind and status.
+    async fn record_failure(
+        self: &Arc<Self>,
         claim_id: &str,
-        claim: &Path,
         mut state: ClaimState,
         now_ms: u64,
-        reason: &str,
+        failure: RunFailure,
     ) {
+        let (kind, status) = match failure {
+            RunFailure::Failed { kind, status } => (kind, status),
+            RunFailure::Denied { status } => ("denied", Some(status)),
+        };
+        let status = status.map_or_else(|| "none".to_string(), |s| s.to_string());
         match after_failure(state, &self.settings, now_ms) {
             AfterFailure::RetryAt(at) => {
                 state.next_attempt_at_ms = at;
                 tracing::warn!(
-                    "dimse study collection: run {} of {} for claim {} failed; retrying in {} ms: {}",
+                    "dimse study collection: run {} of {} for claim {} failed ({}, status {}); \
+                     retrying in {} ms",
                     state.attempts,
                     self.settings.max_attempts,
                     claim_id,
-                    at.saturating_sub(now_ms),
-                    reason
+                    kind,
+                    status,
+                    at.saturating_sub(now_ms)
                 );
-                if let Err(e) = write_claim_state(claim, state) {
+                let claim = self.claimed_dir().join(claim_id);
+                if let Some(Err(e)) = blocking(move || write_claim_state(&claim, state)).await {
                     tracing::error!(
                         "dimse study collection: could not save the retry time of claim {}: {}",
                         claim_id,
@@ -529,22 +857,24 @@ impl StudyCollector {
             }
             AfterFailure::GiveUp => {
                 tracing::error!(
-                    "dimse study collection: claim {} failed {} run(s); moving it to failed/: {}",
+                    "dimse study collection: claim {} failed {} run(s) ({}, status {}); \
+                     moving it to failed/",
                     claim_id,
                     state.attempts,
-                    reason
+                    kind,
+                    status
                 );
-                self.move_to_failed(claim_id);
+                self.move_to_failed(claim_id).await;
             }
         }
     }
 
     /// Move a claim to `failed/`. The study is never deleted, so an operator
     /// can inspect or resend it.
-    fn move_to_failed(&self, claim_id: &str) {
+    async fn move_to_failed(self: &Arc<Self>, claim_id: &str) {
         let from = self.claimed_dir().join(claim_id);
         let to = self.failed_dir().join(claim_id);
-        if let Err(e) = std::fs::rename(&from, &to) {
+        if let Some(Err(e)) = blocking(move || std::fs::rename(&from, &to)).await {
             tracing::error!(
                 "dimse study collection: could not move claim {} to failed/: {}",
                 claim_id,
@@ -553,15 +883,59 @@ impl StudyCollector {
         }
     }
 
-    /// Claim idle studies, then run the claims that are due.
-    pub(crate) async fn sweep(&self, runner: &dyn StudyRunner, now: SystemTime) {
-        if let Err(e) = self.claim_idle(now) {
-            tracing::error!(
+    /// Claim idle studies, then run the claims that are due, one at a time.
+    /// Stops starting runs once `cancel` fires.
+    pub(crate) async fn sweep(
+        self: &Arc<Self>,
+        runner: &dyn StudyRunner,
+        now: SystemTime,
+        cancel: &CancellationToken,
+    ) {
+        let this = Arc::clone(self);
+        match blocking(move || this.claim_idle(now)).await {
+            Some(Ok(report)) => {
+                for claim_id in &report.claimed {
+                    tracing::info!(
+                        "dimse study collection: claimed a study as claim {}",
+                        claim_id
+                    );
+                }
+                for key in &report.removed_empty {
+                    tracing::info!(
+                        "dimse study collection: removed staging folder {} with no instance",
+                        key
+                    );
+                }
+                for (key, e) in &report.errors {
+                    tracing::error!(
+                        "dimse study collection: staging folder {:?} could not be checked: {}",
+                        key,
+                        e
+                    );
+                }
+            }
+            Some(Err(e)) => tracing::error!(
                 "dimse study collection: claiming idle studies failed: {}",
                 e
-            );
+            ),
+            None => {}
         }
-        self.run_due(runner, now).await;
+
+        let this = Arc::clone(self);
+        let claims = match blocking(move || this.list_claims()).await {
+            Some(Ok(claims)) => claims,
+            Some(Err(e)) => {
+                tracing::error!("dimse study collection: {}", e);
+                return;
+            }
+            None => return,
+        };
+        for claim_id in claims {
+            if cancel.is_cancelled() {
+                return;
+            }
+            self.attempt(&claim_id, runner, now, cancel).await;
+        }
     }
 
     /// The pause between sweeps.
@@ -569,9 +943,9 @@ impl StudyCollector {
         self.settings.idle.min(MAX_SWEEP_INTERVAL)
     }
 
-    /// Sweep until `shutdown` fires. A run in progress finishes first, unless
-    /// the adapter aborts the task after its stop timeout. Its claim then
-    /// stays in `.claimed/` and runs again after a restart.
+    /// Sweep until `shutdown` fires. A run in progress is dropped when it
+    /// fires. Its claim stays in `.claimed/`, the attempt is given back, and
+    /// it runs again after a restart.
     pub(crate) fn spawn(
         self: Arc<Self>,
         registration: RootRegistration,
@@ -585,10 +959,18 @@ impl StudyCollector {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(self.sweep_interval()) => {}
                 }
-                self.sweep(runner.as_ref(), SystemTime::now()).await;
+                self.sweep(runner.as_ref(), SystemTime::now(), &shutdown)
+                    .await;
             }
         })
     }
+}
+
+/// Flush `path`, a file or a folder, to disk.
+fn sync_path(path: &Path, action: &'static str) -> Result<(), StudyCollectionError> {
+    std::fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(io_error(action))
 }
 
 /// Link `src` to `dst` without replacing or following anything at `dst`.
@@ -627,24 +1009,33 @@ fn same_instance(src: &Path, dst: &Path) -> Result<(), StudyCollectionError> {
     }
 }
 
-/// The newest modification time of the instances in `dir`, or `None` when
-/// it holds none.
-fn newest_instance_time(dir: &Path) -> Result<Option<SystemTime>, StudyCollectionError> {
+/// The oldest and newest modification times of the instances in `dir`, or
+/// `None` when it holds none.
+fn scan_instances(dir: &Path) -> Result<Option<InstanceScan>, StudyCollectionError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error("list a study's instances")(e)),
     };
-    let mut newest = None;
+    let mut scan: Option<InstanceScan> = None;
     for entry in entries {
         let entry = entry.map_err(io_error("list a study's instances"))?;
         let modified = entry
             .metadata()
             .and_then(|m| m.modified())
             .map_err(io_error("read an instance's modification time"))?;
-        newest = Some(newest.map_or(modified, |n: SystemTime| n.max(modified)));
+        scan = Some(match scan {
+            None => InstanceScan {
+                oldest: modified,
+                newest: modified,
+            },
+            Some(s) => InstanceScan {
+                oldest: s.oldest.min(modified),
+                newest: s.newest.max(modified),
+            },
+        });
     }
-    Ok(newest)
+    Ok(scan)
 }
 
 fn count_instances(dir: &Path) -> Result<usize, StudyCollectionError> {
@@ -691,407 +1082,5 @@ fn write_claim_state(claim: &Path, state: ClaimState) -> Result<(), StudyCollect
     std::fs::rename(&temp, claim.join(ATTEMPTS_FILE)).map_err(io_error("save the attempts file"))
 }
 
-fn remove_claim(claim: &Path, claim_id: &str) {
-    if let Err(e) = std::fs::remove_dir_all(claim) {
-        tracing::warn!(
-            "dimse study collection: could not remove claim {}: {}",
-            claim_id,
-            e
-        );
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn settings() -> StudyCollectionSettings {
-        StudyCollectionSettings {
-            idle: Duration::from_millis(100),
-            max_attempts: 3,
-            retry_base: Duration::from_millis(1000),
-        }
-    }
-
-    fn collector(dir: &Path) -> StudyCollector {
-        let collector = StudyCollector::new(dir.join("root"), settings());
-        collector.prepare().expect("prepare");
-        collector
-    }
-
-    /// Write an instance file into the incoming folder, as the adapter does.
-    fn received(collector: &StudyCollector, bytes: &[u8]) -> PathBuf {
-        let path = collector
-            .incoming_dir()
-            .join(format!("{}.dcm", uuid::Uuid::new_v4()));
-        std::fs::write(&path, bytes).expect("write instance");
-        path
-    }
-
-    fn peer() -> HashMap<String, String> {
-        HashMap::from([
-            ("remote_addr".to_string(), "127.0.0.1".to_string()),
-            ("remote_port".to_string(), "4242".to_string()),
-        ])
-    }
-
-    fn stage(
-        collector: &StudyCollector,
-        study: &str,
-        sop: &str,
-        bytes: &[u8],
-    ) -> Result<(), StudyCollectionError> {
-        let path = received(collector, bytes);
-        let result = collector.stage(&path, study, sop, peer());
-        let _ = std::fs::remove_file(&path);
-        result
-    }
-
-    fn later() -> SystemTime {
-        SystemTime::now() + Duration::from_secs(60)
-    }
-
-    fn dirs_in(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        names.sort();
-        names
-    }
-
-    /// A runner that records each run and answers from a fixed result.
-    struct FakeRunner {
-        runs: Mutex<Vec<StudyRun>>,
-        fail: bool,
-        calls: AtomicUsize,
-    }
-
-    impl FakeRunner {
-        fn new(fail: bool) -> Self {
-            Self {
-                runs: Mutex::new(Vec::new()),
-                fail,
-                calls: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl StudyRunner for FakeRunner {
-        async fn run_study(&self, run: StudyRun) -> Result<(), String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.runs.lock().unwrap().push(run);
-            if self.fail {
-                Err("upstream refused the study".to_string())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    #[test]
-    fn stages_an_instance_with_its_study_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-
-        stage(&c, "1.2.3", "1.2.3.1", b"instance").expect("staged");
-
-        let study = c.staging_dir().join("1.2.3");
-        assert_eq!(
-            std::fs::read(study.join(INSTANCES).join("1.2.3.1.dcm")).unwrap(),
-            b"instance"
-        );
-        let record = read_record(&study).expect("record");
-        assert_eq!(record.study_instance_uid, "1.2.3");
-        assert_eq!(record.peer, peer());
-        assert!(
-            dirs_in(&c.incoming_dir()).is_empty(),
-            "no temporary file is left"
-        );
-    }
-
-    #[test]
-    fn an_identical_resend_counts_as_stored() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-
-        stage(&c, "1.2.3", "1.2.3.1", b"instance").expect("first");
-        stage(&c, "1.2.3", "1.2.3.1", b"instance").expect("identical resend");
-
-        assert_eq!(
-            dirs_in(&c.staging_dir().join("1.2.3").join(INSTANCES)),
-            vec!["1.2.3.1.dcm"]
-        );
-    }
-
-    #[test]
-    fn a_resend_with_different_bytes_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-
-        stage(&c, "1.2.3", "1.2.3.1", b"instance").expect("first");
-        let error = stage(&c, "1.2.3", "1.2.3.1", b"tampered").expect_err("different bytes");
-
-        assert!(
-            matches!(error, StudyCollectionError::ConflictingInstance),
-            "{error}"
-        );
-        let kept = c
-            .staging_dir()
-            .join("1.2.3")
-            .join(INSTANCES)
-            .join("1.2.3.1.dcm");
-        assert_eq!(std::fs::read(kept).unwrap(), b"instance");
-    }
-
-    #[test]
-    fn two_studies_stay_apart() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-
-        stage(&c, "1.study.A", "1.a.1", b"a1").unwrap();
-        stage(&c, "1.study.B", "1.b.1", b"b1").unwrap();
-        stage(&c, "1.study.A", "1.a.2", b"a2").unwrap();
-
-        assert_eq!(dirs_in(&c.staging_dir()), vec!["1.study.A", "1.study.B"]);
-        assert_eq!(
-            dirs_in(&c.staging_dir().join("1.study.A").join(INSTANCES)),
-            vec!["1.a.1.dcm", "1.a.2.dcm"]
-        );
-        assert_eq!(
-            dirs_in(&c.staging_dir().join("1.study.B").join(INSTANCES)),
-            vec!["1.b.1.dcm"]
-        );
-    }
-
-    #[test]
-    fn dot_uids_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-
-        for uid in ["", ".", ".."] {
-            let error = stage(&c, uid, "1.2.3.1", b"instance").expect_err("study uid");
-            assert!(
-                matches!(error, StudyCollectionError::UnusableName(_)),
-                "{uid:?}"
-            );
-            let error = stage(&c, "1.2.3", uid, b"instance").expect_err("sop uid");
-            assert!(
-                matches!(error, StudyCollectionError::UnusableName(_)),
-                "{uid:?}"
-            );
-        }
-        assert!(!dir.path().join("root").join("1.2.3.1.dcm").exists());
-        assert!(!c.root.join(STUDY_FILE).exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symlink_at_the_destination_is_never_followed_or_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-        let target = dir.path().join("target.txt");
-        std::fs::write(&target, b"instance").unwrap();
-        let instances = c.staging_dir().join("1.2.3").join(INSTANCES);
-        std::fs::create_dir_all(&instances).unwrap();
-        let destination = instances.join("1.2.3.1.dcm");
-        std::os::unix::fs::symlink(&target, &destination).unwrap();
-
-        // Same bytes as the symlink's target, so following it would pass.
-        let error = stage(&c, "1.2.3", "1.2.3.1", b"instance").expect_err("symlink");
-
-        assert!(
-            matches!(error, StudyCollectionError::NotARegularFile),
-            "{error}"
-        );
-        assert!(std::fs::symlink_metadata(&destination)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(std::fs::read(&target).unwrap(), b"instance");
-    }
-
-    #[test]
-    fn claims_only_studies_that_are_idle() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-        stage(&c, "1.2.3", "1.2.3.1", b"instance").unwrap();
-
-        assert!(
-            c.claim_idle(SystemTime::now()).unwrap().is_empty(),
-            "too recent"
-        );
-
-        let claims = c.claim_idle(later()).unwrap();
-        assert_eq!(claims.len(), 1);
-        assert!(dirs_in(&c.staging_dir()).is_empty());
-        let claim = c.claimed_dir().join(&claims[0]);
-        assert!(claim.join(INSTANCES).join("1.2.3.1.dcm").exists());
-        assert_eq!(read_claim_state(&claim).unwrap(), ClaimState::default());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_successful_run_removes_the_claim() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-        stage(&c, "1.2.3", "1.2.3.1", b"one").unwrap();
-        stage(&c, "1.2.3", "1.2.3.2", b"two").unwrap();
-        let runner = FakeRunner::new(false);
-
-        c.sweep(&runner, later()).await;
-
-        let runs = runner.runs.lock().unwrap();
-        assert_eq!(runs.len(), 1, "one run for the study");
-        assert_eq!(runs[0].instance_count, 2);
-        assert_eq!(
-            runs[0].meta.get("StudyInstanceUID").map(String::as_str),
-            Some("1.2.3")
-        );
-        assert_eq!(
-            runs[0].meta.get("remote_addr").map(String::as_str),
-            Some("127.0.0.1")
-        );
-        assert!(runs[0]
-            .local_study
-            .package_dir()
-            .starts_with(c.claimed_dir()));
-        assert!(dirs_in(&c.claimed_dir()).is_empty());
-        assert!(dirs_in(&c.failed_dir()).is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_failing_study_is_retried_with_backoff_then_moved_to_failed() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-        stage(&c, "1.2.3", "1.2.3.1", b"one").unwrap();
-        let runner = FakeRunner::new(true);
-        let start = later();
-
-        c.sweep(&runner, start).await;
-        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
-        let claim_id = dirs_in(&c.claimed_dir()).pop().expect("claim kept");
-        let state = read_claim_state(&c.claimed_dir().join(&claim_id)).unwrap();
-        assert_eq!(state.attempts, 1);
-        assert_eq!(state.next_attempt_at_ms, millis_since_epoch(start) + 1000);
-
-        // Not due yet.
-        c.sweep(&runner, start + Duration::from_millis(500)).await;
-        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
-
-        c.sweep(&runner, start + Duration::from_millis(1000)).await;
-        assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
-        let state = read_claim_state(&c.claimed_dir().join(&claim_id)).unwrap();
-        assert_eq!(
-            state.next_attempt_at_ms,
-            millis_since_epoch(start) + 1000 + 2000,
-            "the second wait doubles"
-        );
-
-        c.sweep(&runner, start + Duration::from_millis(3000)).await;
-        assert_eq!(runner.calls.load(Ordering::SeqCst), 3);
-        assert!(dirs_in(&c.claimed_dir()).is_empty());
-        let failed = c.failed_dir().join(&claim_id);
-        assert!(
-            failed.join(INSTANCES).join("1.2.3.1.dcm").exists(),
-            "the study is kept"
-        );
-
-        c.sweep(&runner, start + Duration::from_secs(3600)).await;
-        assert_eq!(
-            runner.calls.load(Ordering::SeqCst),
-            3,
-            "a failed study never runs again"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_restart_resumes_staged_and_claimed_studies() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = collector(dir.path());
-        stage(&first, "1.study.A", "1.a.1", b"a").unwrap();
-        stage(&first, "1.study.B", "1.b.1", b"b").unwrap();
-        // A and B are claimed before the stop, C is still staged.
-        let claimed = first.claim_idle(later()).unwrap();
-        assert_eq!(claimed.len(), 2);
-        stage(&first, "1.study.C", "1.c.1", b"c").unwrap();
-        // A copy from a C-STORE that never finished.
-        received(&first, b"partial");
-        drop(first);
-
-        let second = collector(dir.path());
-        assert!(
-            dirs_in(&second.incoming_dir()).is_empty(),
-            "unfinished copies are removed"
-        );
-        let runner = FakeRunner::new(false);
-        second.sweep(&runner, later()).await;
-
-        let mut studies: Vec<String> = runner
-            .runs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|r| r.meta["StudyInstanceUID"].clone())
-            .collect();
-        studies.sort();
-        assert_eq!(studies, vec!["1.study.A", "1.study.B", "1.study.C"]);
-        assert!(dirs_in(&second.claimed_dir()).is_empty());
-        assert!(dirs_in(&second.staging_dir()).is_empty());
-    }
-
-    #[test]
-    fn a_second_collector_cannot_use_the_same_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = collector(dir.path());
-        let registration = c.register("pipe").expect("first");
-
-        let error = collector(dir.path())
-            .register("pipe")
-            .err()
-            .expect("second");
-        assert!(matches!(error, StudyCollectionError::RootInUse(_)));
-
-        drop(registration);
-        assert!(collector(dir.path()).register("pipe").is_ok());
-    }
-
-    #[test]
-    fn retry_delay_doubles_and_is_capped() {
-        let base = Duration::from_millis(1000);
-        assert_eq!(retry_delay(base, 1), Duration::from_millis(1000));
-        assert_eq!(retry_delay(base, 2), Duration::from_millis(2000));
-        assert_eq!(retry_delay(base, 4), Duration::from_millis(8000));
-        assert_eq!(retry_delay(base, 40), MAX_RETRY_DELAY);
-    }
-
-    /// The study UID identifies a patient's study. A failed run is logged at
-    /// WARN and ERROR, the levels that reach production logs.
-    #[tokio::test(flavor = "current_thread")]
-    async fn logs_never_contain_the_study_uid() {
-        let marker = "1.2.826.0.1.424242.987654";
-        let dir = tempfile::tempdir().unwrap();
-        let c = StudyCollector::new(
-            dir.path().join("root"),
-            StudyCollectionSettings {
-                max_attempts: 1,
-                ..settings()
-            },
-        );
-        c.prepare().unwrap();
-        stage(&c, marker, "1.2.826.0.1.424242.1", b"one").unwrap();
-        let (log, _guard) = crate::logging::test_capture::capture_debug();
-
-        c.sweep(&FakeRunner::new(true), later()).await;
-
-        let text = log.contents();
-        assert!(text.contains("moving it to failed/"), "log: {text}");
-        assert!(!text.contains(marker), "study UID leaked: {text}");
-        assert!(!text.contains("424242"), "a UID leaked: {text}");
-    }
-}
+pub(crate) mod tests;

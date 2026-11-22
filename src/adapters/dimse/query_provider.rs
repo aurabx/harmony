@@ -1,6 +1,8 @@
 use crate::adapters::dimse::envelope_unwrapper::{unwrap_response, UnwrappedContent};
 use crate::adapters::dimse::status_mapper;
-use crate::adapters::dimse::study_collector::{StudyCollector, StudyRun, StudyRunner};
+use crate::adapters::dimse::study_collector::{
+    staging_key, RunFailure, StudyCollectionError, StudyCollector, StudyRun, StudyRunner,
+};
 use crate::config::config::Config;
 use crate::globals::{get_config, get_storage};
 use crate::models::envelope::command::{Command, Operation};
@@ -379,38 +381,13 @@ impl PipelineQueryProvider {
         config: &Config,
         command: Command,
         body: serde_json::Value,
-        mut meta: HashMap<String, String>,
+        meta: HashMap<String, String>,
         in_process: RequestInProcess,
     ) -> DimseResult<Option<ResponseEnvelope<Vec<u8>>>> {
-        // Resolve endpoint service and options
-        let endpoint = config.endpoints.get(&self.endpoint).ok_or_else(|| {
-            DimseError::operation_failed(format!("Unknown endpoint '{}'", self.endpoint))
-        })?;
-        let service = endpoint
-            .resolve_service()
-            .map_err(|e| DimseError::operation_failed(format!("Resolve service failed: {}", e)))?;
-        let options_owned: HashMap<String, serde_json::Value> =
-            endpoint.options.clone().unwrap_or_default();
-        let options = &options_owned;
-
-        // Build ProtocolCtx for DIMSE with typed Command.
-        // The Command is the single source of truth for the operation.
-        meta.insert("protocol".into(), "dimse".into());
         let operation = command.operation;
-        let ctx = ProtocolCtx {
-            protocol: Protocol::Dimse,
-            payload: serde_json::to_vec(&body).unwrap_or_default(),
-            meta,
-            attrs: serde_json::json!({}),
-            command: Some(command),
-        };
-
-        // Let the service build the request envelope
-        let mut request_envelope = service
-            .build_protocol_envelope(ctx.clone(), options)
-            .await
-            .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
-        request_envelope.in_process = in_process;
+        let (request_envelope, ctx) = self
+            .build_request(config, command, body, meta, in_process)
+            .await?;
 
         // Get pipeline configuration
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
@@ -432,6 +409,49 @@ impl PipelineQueryProvider {
                 PipelineFailure::Failed(error) => Err(error),
             },
         }
+    }
+
+    /// Build the request envelope and protocol context for one DIMSE
+    /// operation through this provider's endpoint.
+    async fn build_request(
+        &self,
+        config: &Config,
+        command: Command,
+        body: serde_json::Value,
+        mut meta: HashMap<String, String>,
+        in_process: RequestInProcess,
+    ) -> DimseResult<(
+        crate::models::envelope::envelope::RequestEnvelope<Vec<u8>>,
+        ProtocolCtx,
+    )> {
+        // Resolve endpoint service and options
+        let endpoint = config.endpoints.get(&self.endpoint).ok_or_else(|| {
+            DimseError::operation_failed(format!("Unknown endpoint '{}'", self.endpoint))
+        })?;
+        let service = endpoint
+            .resolve_service()
+            .map_err(|e| DimseError::operation_failed(format!("Resolve service failed: {}", e)))?;
+        let options: HashMap<String, serde_json::Value> =
+            endpoint.options.clone().unwrap_or_default();
+
+        // Build ProtocolCtx for DIMSE with typed Command.
+        // The Command is the single source of truth for the operation.
+        meta.insert("protocol".into(), "dimse".into());
+        let ctx = ProtocolCtx {
+            protocol: Protocol::Dimse,
+            payload: serde_json::to_vec(&body).unwrap_or_default(),
+            meta,
+            attrs: serde_json::json!({}),
+            command: Some(command),
+        };
+
+        // Let the service build the request envelope
+        let mut request_envelope = service
+            .build_protocol_envelope(ctx.clone(), &options)
+            .await
+            .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
+        request_envelope.in_process = in_process;
+        Ok((request_envelope, ctx))
     }
 
     /// Execute a DIMSE operation through the pipeline with streaming support
@@ -834,6 +854,12 @@ impl PipelineQueryProvider {
             .sop_instance_uid
             .clone()
             .ok_or_else(|| DimseError::operation_failed("C-STORE has no SOP Instance UID"))?;
+        let calling_ae = ds_meta.calling_ae_title.clone().unwrap_or_default();
+        let key = staging_key(&study_uid, &peer_addr.ip().to_string(), &calling_ae);
+
+        // Held until staging ends, on every path, so a sweep never claims a
+        // study while one of its instances is still being written.
+        let _in_flight = collector.begin_store(&key);
 
         // Removed on drop, after the instance is linked into its study.
         let stored_copy = StoredInstanceCopy::new(
@@ -844,26 +870,47 @@ impl PipelineQueryProvider {
         );
         let instance = stored_copy.path().to_path_buf();
         let collector = Arc::clone(collector);
-        let peer = peer_meta(peer_addr);
-        tokio::task::spawn_blocking(move || collector.stage(&instance, &study_uid, &sop_uid, peer))
-            .await
-            .map_err(|e| {
-                DimseError::operation_failed(format!("C-STORE study staging stopped: {}", e))
-            })?
-            .map_err(|e| {
-                DimseError::operation_failed(format!("C-STORE study staging failed: {}", e))
-            })
+        let mut peer = peer_meta(peer_addr);
+        peer.insert("calling_ae_title".to_string(), calling_ae);
+        let staged = tokio::task::spawn_blocking(move || {
+            collector.stage(&instance, &key, &study_uid, &sop_uid, peer)
+        })
+        .await
+        .map_err(|e| {
+            DimseError::operation_failed(format!("C-STORE study staging stopped: {}", e))
+        })?;
+        match staged {
+            Ok(()) => Ok(()),
+            // PS3.4 B.2.3: Refused, Out of Resources.
+            Err(e @ StudyCollectionError::StudyFull { .. }) => Err(DimseError::status(
+                0xA700,
+                format!("C-STORE study staging refused: {}", e),
+            )),
+            Err(e) => Err(DimseError::operation_failed(format!(
+                "C-STORE study staging failed: {}",
+                e
+            ))),
+        }
     }
 
-    /// Run the pipeline once for a collected study.
+    /// Run the pipeline once for a collected study and judge its result.
     ///
     /// The body describes the study and holds no host path. Middleware
-    /// reads the study folder from `RequestInProcess::local_study`.
-    pub(crate) async fn run_study(&self, config: &Config, run: StudyRun) -> DimseResult<()> {
-        let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
-            DimseError::operation_failed(format!("Pipeline '{}' not found", self.pipeline))
-        })?;
-        let streaming = PipelineExecutor::is_streaming_pipeline(pipeline_cfg, config);
+    /// reads the study folder from `RequestInProcess::local_study`. The
+    /// outcome holds only a kind and a status, never the receiver's text, so
+    /// the collector cannot log patient data from it.
+    pub(crate) async fn run_study(&self, config: &Config, run: StudyRun) -> Result<(), RunFailure> {
+        let setup = |_: DimseError| RunFailure::Failed {
+            kind: "pipeline setup",
+            status: None,
+        };
+        let pipeline_cfg = config
+            .pipelines
+            .get(&self.pipeline)
+            .ok_or(RunFailure::Failed {
+                kind: "pipeline not found",
+                status: None,
+            })?;
         tracing::info!(
             "Running pipeline '{}' once for collected study claim {} ({} instance(s))",
             self.pipeline,
@@ -878,8 +925,48 @@ impl PipelineQueryProvider {
             local_study: Some(run.local_study),
             ..Default::default()
         };
-        self.run_store(config, streaming, body, run.meta, in_process)
+        let command = Command::new(Operation::Store).with_source("dimse_adapter");
+        let (request, ctx) = self
+            .build_request(config, command, body, run.meta, in_process)
             .await
+            .map_err(setup)?;
+
+        let result = if PipelineExecutor::is_streaming_pipeline(pipeline_cfg, config) {
+            Self::execute_streaming_to_last(request, &self.pipeline, pipeline_cfg, config, &ctx)
+                .await
+        } else {
+            PipelineExecutor::execute(request, &self.pipeline, pipeline_cfg, config, &ctx).await
+        };
+        study_run_outcome(result)
+    }
+
+    /// Run a streaming pipeline and keep its last envelope.
+    async fn execute_streaming_to_last(
+        request: crate::models::envelope::envelope::RequestEnvelope<Vec<u8>>,
+        pipeline_name: &str,
+        pipeline_cfg: &crate::models::pipelines::config::Pipeline,
+        config: &Config,
+        ctx: &ProtocolCtx,
+    ) -> Result<ResponseEnvelope<Vec<u8>>, PipelineError> {
+        use futures_util::StreamExt;
+        let mut stream =
+            PipelineExecutor::execute_streaming(request, pipeline_name, pipeline_cfg, config, ctx)
+                .await?;
+        let mut last = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(envelope) => last = Some(envelope),
+                Err(e) => {
+                    return Err(PipelineError::BackendError(format!(
+                        "Streaming pipeline yielded error: {}",
+                        e
+                    )))
+                }
+            }
+        }
+        last.ok_or_else(|| {
+            PipelineError::BackendError("Streaming pipeline produced no response envelopes".into())
+        })
     }
 
     /// The datasets for a `run` result. A run that matched nothing has none.
@@ -1431,6 +1518,45 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
     }
 }
 
+/// HTTP statuses that mean a policy refused the study. Such a refusal is
+/// final, so the study is not retried.
+fn is_denial_status(status: u16) -> bool {
+    matches!(status, 401 | 403 | 429)
+}
+
+/// Judge the pipeline result of a study run.
+///
+/// A policy denial, as a pipeline error or as a 401, 403 or 429 response, is
+/// `Denied`. Any other failure is `Failed`, with a kind and the status only.
+fn study_run_outcome(
+    result: Result<ResponseEnvelope<Vec<u8>>, PipelineError>,
+) -> Result<(), RunFailure> {
+    match result {
+        Err(error) => {
+            let status =
+                crate::adapters::http::router::map_pipeline_error_to_status(&error).as_u16();
+            if is_denial_status(status) {
+                Err(RunFailure::Denied { status })
+            } else {
+                Err(RunFailure::Failed {
+                    kind: "pipeline error",
+                    status: Some(status),
+                })
+            }
+        }
+        Ok(response) => {
+            let status = response.response_details.status;
+            if is_denial_status(status) {
+                return Err(RunFailure::Denied { status });
+            }
+            PipelineQueryProvider::check_store_response(&response).map_err(|_| RunFailure::Failed {
+                kind: "store rejected",
+                status: Some(status),
+            })
+        }
+    }
+}
+
 /// Runs a collected study through the endpoint's pipeline, under the config
 /// in force when the run starts.
 pub(crate) struct PipelineStudyRunner {
@@ -1447,12 +1573,12 @@ impl PipelineStudyRunner {
 
 #[async_trait]
 impl StudyRunner for PipelineStudyRunner {
-    async fn run_study(&self, run: StudyRun) -> Result<(), String> {
-        let config = get_config().ok_or_else(|| "Global config not set".to_string())?;
-        self.provider
-            .run_study(&config, run)
-            .await
-            .map_err(|e| e.to_string())
+    async fn run_study(&self, run: StudyRun) -> Result<(), RunFailure> {
+        let config = get_config().ok_or(RunFailure::Failed {
+            kind: "global config not set",
+            status: None,
+        })?;
+        self.provider.run_study(&config, run).await
     }
 }
 
@@ -3144,5 +3270,84 @@ module = ""
         drop(StoredInstanceCopy::new(path.clone()));
 
         assert!(!path.exists());
+    }
+
+    // ── Study run outcome ───────────────────────────────────────────────
+
+    #[test]
+    fn study_run_outcome_treats_a_policy_refusal_as_a_denial() {
+        use crate::models::middleware::types::denial_errors::{AccessDenied, RateLimitExceeded};
+        let denied = |e: Box<dyn std::error::Error + Send + Sync>| {
+            study_run_outcome(Err(PipelineError::MiddlewareError(e)))
+        };
+        assert_eq!(
+            denied(Box::new(AccessDenied("ip".into()))),
+            Err(RunFailure::Denied { status: 403 })
+        );
+        assert_eq!(
+            denied(Box::new(RateLimitExceeded("rate".into()))),
+            Err(RunFailure::Denied { status: 429 })
+        );
+        for status in [401u16, 403, 429] {
+            let mut response = store_response(None, None);
+            response.response_details.status = status;
+            assert_eq!(
+                study_run_outcome(Ok(response)),
+                Err(RunFailure::Denied { status })
+            );
+        }
+    }
+
+    #[test]
+    fn study_run_outcome_keeps_other_failures_for_a_retry() {
+        assert_eq!(
+            study_run_outcome(Err(PipelineError::BackendError("down".into()))),
+            Err(RunFailure::Failed {
+                kind: "pipeline error",
+                status: Some(502)
+            })
+        );
+        let mut response = store_response(None, None);
+        response.response_details.status = 500;
+        assert!(matches!(
+            study_run_outcome(Ok(response)),
+            Err(RunFailure::Failed {
+                status: Some(500),
+                ..
+            })
+        ));
+        assert_eq!(study_run_outcome(Ok(store_response(None, None))), Ok(()));
+    }
+
+    /// A receiver's error text can hold patient data. The outcome carries
+    /// only a kind and a status, so the collector's log never shows it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_receiver_error_body_never_reaches_the_study_log() {
+        let marker = "1.2.826.0.1.424242.555";
+        let response = store_response(
+            None,
+            Some(serde_json::json!({
+                "success": false,
+                "error": format!("PACS refused study {}", marker),
+            })),
+        );
+        let outcome = study_run_outcome(Ok(response));
+        assert_eq!(
+            outcome,
+            Err(RunFailure::Failed {
+                kind: "store rejected",
+                status: Some(200)
+            })
+        );
+
+        let text =
+            crate::adapters::dimse::study_collector::tests::failure_log(outcome, marker).await;
+
+        assert!(text.contains("store rejected"), "log: {text}");
+        assert!(!text.contains("424242"), "receiver text leaked: {text}");
+        assert!(
+            !text.contains("PACS refused"),
+            "receiver text leaked: {text}"
+        );
     }
 }

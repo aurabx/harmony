@@ -495,3 +495,148 @@ fn test_study_mode_is_rejected_on_a_dcmtk_port() {
         other => panic!("expected InvalidEndpoint, got {:?}", other.map(|_| ())),
     }
 }
+
+/// Two study-mode pipelines, `first` and `second`, each with its own
+/// `dicom_scp` endpoint. `extra` is appended to the config.
+fn two_study_pipelines(first: &str, second: &str, second_port: u16, extra: &str) -> String {
+    format!(
+        r#"
+        [proxy]
+        id = "dimse-study-validation-test"
+
+        [network.default]
+        enable_wireguard = false
+        interface = "wg0"
+        [network.default.http]
+        bind_address = "127.0.0.1"
+        bind_port = 8080
+
+        [pipelines."{first}"]
+        networks = ["default"]
+        endpoints = ["scp_a"]
+        backends = []
+        middleware = []
+
+        [pipelines."{second}"]
+        networks = ["default"]
+        endpoints = ["scp_b"]
+        backends = []
+        middleware = []
+
+        [endpoints.scp_a]
+        service = "dicom_scp"
+        [endpoints.scp_a.options]
+        local_aet = "HARMONY_SCP"
+        bind_addr = "127.0.0.1"
+        port = 11199
+        enable_store = true
+        store_unit = "study"
+
+        [endpoints.scp_b]
+        service = "dicom_scp"
+        [endpoints.scp_b.options]
+        local_aet = "HARMONY_SCP"
+        bind_addr = "127.0.0.1"
+        port = {second_port}
+        enable_store = true
+
+        [services.dicom_scp]
+        module = ""
+        {extra}
+    "#
+    )
+}
+
+#[test]
+fn test_study_pipelines_must_not_share_a_collector_folder() {
+    let toml = two_study_pipelines("study a", "study_a", 11200, "").replace(
+        "port = 11200\n        enable_store = true",
+        "port = 11200\n        enable_store = true\n        store_unit = \"study\"",
+    );
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidPipeline { reason, .. }) => {
+            assert!(
+                reason.contains("share the study collection folder"),
+                "{}",
+                reason
+            );
+        }
+        other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn test_study_endpoint_must_own_the_store_route_of_its_listener() {
+    // Both endpoints listen on 11199 and enable C-STORE. Whichever comes
+    // first takes the route, so one order rejects and the other passes.
+    let toml = two_study_pipelines("study", "other", 11199, "");
+    let config: Config = toml::from_str(&toml).expect("TOML parse error");
+    let groups = crate::adapters::dimse::all_listener_groups(&config);
+    let owner_is_study = groups[0]
+        .endpoints
+        .iter()
+        .find(|ep| ep.store_unit_is_study() || ep.endpoint_name == "scp_b")
+        .is_some_and(|ep| ep.endpoint_name == "scp_a");
+    let result = config.validate();
+    if owner_is_study {
+        assert!(result.is_ok(), "{:?}", result.err());
+    } else {
+        match result {
+            Err(ConfigError::InvalidEndpoint { name, reason }) => {
+                assert_eq!(name, "scp_a");
+                assert!(reason.contains("takes the operation first"), "{}", reason);
+            }
+            other => panic!("expected InvalidEndpoint, got {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+#[test]
+fn test_study_pipeline_rejects_consumers_of_a_single_instance() {
+    let storage = r#"
+        [pipelines.study]
+        networks = ["default"]
+        endpoints = ["scp"]
+        backends = ["archive"]
+        middleware = []
+
+        [endpoints.scp]
+        service = "dicom_scp"
+        [endpoints.scp.options]
+        local_aet = "HARMONY_SCP"
+        bind_addr = "127.0.0.1"
+        port = 11300
+        enable_store = true
+        store_unit = "study"
+
+        [backends.archive]
+        service = "storage"
+        [backends.archive.options]
+        root = "./tmp/archive"
+        content = "dicom_part10"
+
+        [services.storage]
+        module = ""
+    "#;
+    let toml = two_study_pipelines("a", "b", 11200, storage);
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidPipeline { name, reason }) => {
+            assert_eq!(name, "study");
+            assert!(reason.contains("dicom_part10"), "{}", reason);
+        }
+        other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
+    }
+
+    let toml = dimse_study_config(
+        r#"enable_store = true
+        store_unit = "study""#,
+        r#"["dicom_to_dicomweb"]"#,
+    );
+    match load_config_from_str(&toml) {
+        Err(ConfigError::InvalidPipeline { name, reason }) => {
+            assert_eq!(name, "study");
+            assert!(reason.contains("dicom_to_dicomweb"), "{}", reason);
+        }
+        other => panic!("expected InvalidPipeline, got {:?}", other.map(|_| ())),
+    }
+}

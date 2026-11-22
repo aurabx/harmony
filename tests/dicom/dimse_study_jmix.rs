@@ -158,6 +158,37 @@ fn sample_instance() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/dicom/study_1/series_1/CT.1.1.dcm")
 }
 
+/// A copy of the sample instance in `dir` with a new SOP Instance UID, so
+/// it is a second instance of the same study.
+fn second_instance(dir: &Path) -> PathBuf {
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_dictionary_std::tags;
+
+    let uid = format!("2.25.{}", uuid::Uuid::new_v4().as_u128());
+    let mut object = dicom_object::open_file(sample_instance()).expect("open the sample");
+    object.put(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(uid.as_str()),
+    ));
+    object.update_meta(|meta| meta.media_storage_sop_instance_uid = uid.clone());
+    let path = dir.join("second.dcm");
+    object
+        .write_to_file(&path)
+        .expect("write the second instance");
+    path
+}
+
+async fn storescu(port: u16, files: &[PathBuf]) -> std::process::ExitStatus {
+    tokio::process::Command::new("storescu")
+        .args(["-aet", "TEST_SCU", "-aec", "HARMONY_SCP", "127.0.0.1"])
+        .arg(port.to_string())
+        .args(files)
+        .status()
+        .await
+        .expect("run storescu")
+}
+
 async fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -172,6 +203,7 @@ async fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) ->
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn a_collected_study_is_sent_once_through_the_backend() {
     if !dcmtk_available() {
         eprintln!("Skipping test: storescu (DCMTK) not available");
@@ -185,13 +217,7 @@ async fn a_collected_study_is_sent_once_through_the_backend() {
         ScpTestHarness::new(config(storage.path(), scp_port, upstream_port), "default");
     harness.start().await.expect("start test harness");
 
-    let status = tokio::process::Command::new("storescu")
-        .args(["-aet", "TEST_SCU", "-aec", "HARMONY_SCP", "127.0.0.1"])
-        .arg(scp_port.to_string())
-        .arg(sample_instance())
-        .status()
-        .await
-        .expect("run storescu");
+    let status = storescu(scp_port, &[sample_instance()]).await;
     let answered_at = Instant::now();
     assert!(
         status.success(),
@@ -248,6 +274,50 @@ async fn a_collected_study_is_sent_once_through_the_backend() {
     .await
     .expect("the claim is removed");
     assert_eq!(upstream.uploads.lock().unwrap().len(), 1, "sent once");
+
+    harness.shutdown().await.expect("shutdown harness");
+}
+
+/// Two instances of one study, sent in one association, become one upload.
+#[tokio::test]
+#[serial_test::serial]
+async fn two_instances_of_a_study_become_one_upload() {
+    if !dcmtk_available() {
+        eprintln!("Skipping test: storescu (DCMTK) not available");
+        return;
+    }
+
+    let storage = tempfile::tempdir().expect("storage");
+    let input = tempfile::tempdir().expect("input");
+    let scp_port = free_port();
+    let (upstream_port, upstream) = start_upstream().await;
+    let mut harness =
+        ScpTestHarness::new(config(storage.path(), scp_port, upstream_port), "default");
+    harness.start().await.expect("start test harness");
+
+    let files = [sample_instance(), second_instance(input.path())];
+    assert!(storescu(scp_port, &files).await.success());
+
+    let received = wait_for(Duration::from_secs(20), || {
+        upstream.uploads.lock().unwrap().first().cloned()
+    })
+    .await
+    .expect("the study reaches the upstream");
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(received.body.to_vec()))
+        .expect("the body opens as a ZIP");
+    let dicom_entries = (0..archive.len())
+        .filter(|&i| {
+            archive
+                .by_index(i)
+                .map(|entry| entry.name().is_ok_and(|name| name.ends_with(".dcm")))
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(dicom_entries, 2, "both instances are in the one package");
+
+    // Give a second upload time to show up, then check there is none.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(upstream.uploads.lock().unwrap().len(), 1, "one upload");
 
     harness.shutdown().await.expect("shutdown harness");
 }

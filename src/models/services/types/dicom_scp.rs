@@ -57,6 +57,11 @@ pub struct StudyCollectionSettings {
     pub max_attempts: u32,
     /// The wait after the first failed run. Each later failure doubles it.
     pub retry_base: std::time::Duration,
+    /// The most instances one study may hold. A C-STORE past it is refused.
+    pub max_instances: usize,
+    /// How long after its first instance a study is claimed, even when
+    /// instances still arrive.
+    pub max_age: std::time::Duration,
 }
 
 impl Default for StudyCollectionSettings {
@@ -65,6 +70,8 @@ impl Default for StudyCollectionSettings {
             idle: std::time::Duration::from_millis(DEFAULT_STUDY_IDLE_MS),
             max_attempts: DEFAULT_STUDY_MAX_ATTEMPTS,
             retry_base: std::time::Duration::from_millis(DEFAULT_STUDY_RETRY_BASE_MS),
+            max_instances: DEFAULT_STUDY_MAX_INSTANCES,
+            max_age: std::time::Duration::from_millis(DEFAULT_STUDY_MAX_AGE_MS),
         }
     }
 }
@@ -72,9 +79,17 @@ impl Default for StudyCollectionSettings {
 const DEFAULT_STUDY_IDLE_MS: u64 = 3000;
 const DEFAULT_STUDY_MAX_ATTEMPTS: u32 = 5;
 const DEFAULT_STUDY_RETRY_BASE_MS: u64 = 1000;
+const DEFAULT_STUDY_MAX_INSTANCES: usize = 10_000;
+const DEFAULT_STUDY_MAX_AGE_MS: u64 = 3_600_000;
 
 /// The options that only apply when `store_unit = "study"`.
-const STUDY_OPTIONS: [&str; 3] = ["study_idle_ms", "study_max_attempts", "study_retry_base_ms"];
+const STUDY_OPTIONS: [&str; 5] = [
+    "study_idle_ms",
+    "study_max_attempts",
+    "study_retry_base_ms",
+    "study_max_instances",
+    "study_max_age_ms",
+];
 
 /// Read `store_unit` and its study settings from `dicom_scp` options.
 ///
@@ -112,6 +127,13 @@ pub fn parse_store_unit(options: &HashMap<String, Value>) -> Result<StoreUnit, S
                 })
                 .transpose()?;
             let retry_base_ms = positive_option(options, "study_retry_base_ms")?;
+            let max_instances = positive_option(options, "study_max_instances")?
+                .map(|n| {
+                    usize::try_from(n)
+                        .map_err(|_| format!("study_max_instances is too large, got {}", n))
+                })
+                .transpose()?;
+            let max_age_ms = positive_option(options, "study_max_age_ms")?;
             Ok(StoreUnit::Study(StudyCollectionSettings {
                 idle: idle_ms
                     .map(std::time::Duration::from_millis)
@@ -120,6 +142,10 @@ pub fn parse_store_unit(options: &HashMap<String, Value>) -> Result<StoreUnit, S
                 retry_base: retry_base_ms
                     .map(std::time::Duration::from_millis)
                     .unwrap_or(defaults.retry_base),
+                max_instances: max_instances.unwrap_or(defaults.max_instances),
+                max_age: max_age_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(defaults.max_age),
             }))
         }
         other => Err(format!(
@@ -638,11 +664,15 @@ mod tests {
                 "study_idle_ms": 500,
                 "study_max_attempts": 2,
                 "study_retry_base_ms": 10,
+                "study_max_instances": 7,
+                "study_max_age_ms": 60000,
             }))),
             Ok(StoreUnit::Study(StudyCollectionSettings {
                 idle: std::time::Duration::from_millis(500),
                 max_attempts: 2,
                 retry_base: std::time::Duration::from_millis(10),
+                max_instances: 7,
+                max_age: std::time::Duration::from_millis(60000),
             }))
         );
     }
@@ -664,7 +694,19 @@ mod tests {
                 serde_json::json!({"store_unit": "study", "study_retry_base_ms": "1s"}),
                 "study_retry_base_ms",
             ),
+            (
+                serde_json::json!({"store_unit": "study", "study_max_instances": 0}),
+                "study_max_instances",
+            ),
+            (
+                serde_json::json!({"store_unit": "study", "study_max_age_ms": 1.5}),
+                "study_max_age_ms",
+            ),
             (serde_json::json!({"study_idle_ms": 500}), "study_idle_ms"),
+            (
+                serde_json::json!({"study_max_age_ms": 500}),
+                "study_max_age_ms",
+            ),
         ] {
             let error = parse_store_unit(&options(bad.clone())).expect_err("rejected");
             assert!(error.contains(named), "{}: {}", bad, error);
