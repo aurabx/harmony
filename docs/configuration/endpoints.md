@@ -268,6 +268,8 @@ store_unit = "instance"       # "instance" or "study" (default: "instance")
 study_idle_ms = 3000          # Idle time that ends a study (default: 3000)
 study_max_attempts = 5        # Pipeline runs before a study moves to failed/ (default: 5)
 study_retry_base_ms = 1000    # Wait after the first failed run; doubles each time (default: 1000)
+study_max_instances = 10000   # Most instances one study may hold (default: 10000)
+study_max_age_ms = 3600000    # Claim a study this long after its first instance, even if busy (default: 3600000)
 ```
 
 `max_dataset_bytes` limits the data set of one DIMSE message. A C-STORE carries one instance per message, so it is a limit on the size of one instance. Harmony aborts the association when a peer sends more.
@@ -340,18 +342,24 @@ This allows you to use middleware to process the file (e.g., extract metadata, f
 
 With `store_unit = "study"`, the pipeline runs once for each study, not once for each instance. Use it for middleware that needs the whole study, such as `dimse_to_jmix`. The design is in [ADR 0002](../adr/0002-dimse-study-collection.md).
 
-1. **Reception**: Each C-STORE writes its instance to `<storage>/dimse-studies/<pipeline>/staging/<StudyInstanceUID>/instances/<SOPInstanceUID>.dcm`. Harmony answers the C-STORE with success once the file is on disk. The pipeline has not run yet.
-2. **Collection**: A resend of the same instance with the same bytes counts as stored. A different instance under the same SOP Instance UID fails the C-STORE.
-3. **Pipeline Execution**: When no instance has arrived for `study_idle_ms`, Harmony moves the study to `.claimed/<claim id>/` and runs the pipeline once, with a `Store` command. Middleware reads the study folder in the process (`local_study`, see [Envelope Types](../architecture/envelope-types.md#in-process-values)). The request body is `{"store_unit": "study", "instance_count": <n>}` and holds no path.
-4. **Outcome**: A successful run removes the claim. A failed run keeps it and runs again after `study_retry_base_ms`, then twice as long after each later failure, up to one hour. After `study_max_attempts` failed runs the study moves to `failed/<claim id>/` and Harmony logs an ERROR. Harmony never deletes a failed study.
+1. **Reception**: Each C-STORE writes its instance to `<storage>/dimse-studies/<pipeline>/staging/<key>/instances/<SOPInstanceUID>.dcm`. `<key>` is a hash of the StudyInstanceUID, the peer IP and the calling AE title. Two senders of the same study get separate studies, and no folder name holds the StudyInstanceUID. Harmony syncs the file and its folder to disk, then answers the C-STORE with success. The pipeline has not run yet.
+2. **Collection**: A resend of the same instance with the same bytes counts as stored. A different instance under the same SOP Instance UID fails the C-STORE. A new instance that would take a study past `study_max_instances` is refused with status 0xA700 (Out of Resources) and is not stored.
+3. **Pipeline Execution**: Harmony claims a study when no instance has arrived for `study_idle_ms` and no C-STORE for it is in progress. It also claims a study once its first instance is older than `study_max_age_ms`, even while instances still arrive. A later instance then starts a new study. Harmony moves the claimed study to `.claimed/<claim id>/` and runs the pipeline once, with a `Store` command. Middleware reads the study folder in the process (`local_study`, see [Envelope Types](../architecture/envelope-types.md#in-process-values)). The request body is `{"store_unit": "study", "instance_count": <n>}` and holds no path. Each claim is locked while it runs.
+4. **Outcome**:
+   - A successful run removes the claim.
+   - A policy denial is final. A run that ends in HTTP 401, 403 or 429, or in a `policies` denial, deletes the study and is not retried.
+   - Any other failure keeps the claim and runs it again after `study_retry_base_ms`, then twice as long after each later failure, up to one hour. After `study_max_attempts` failed runs the study moves to `failed/<claim id>/` and Harmony logs an ERROR. Harmony never deletes a study that failed for any other reason.
+   - A run stopped by shutdown does not count as an attempt. It runs again after a restart.
 
-Staged and claimed studies are on disk, so a restart resumes them. Logs name the claim id, never a StudyInstanceUID.
+Staged and claimed studies are on disk, so a restart resumes them. A staging folder that holds no instance is removed once it is idle. Harmony removes a folder by moving it into `done/` first, and clears `done/` at start. Logs name the claim id or staging key and the failure kind and status. They never show a UID or the receiver's error text.
 
 Rules:
 
 - `store_unit = "study"` needs `enable_store = true`.
-- A pipeline can have one study-mode endpoint.
+- A pipeline can have one study-mode endpoint. Two study pipelines whose names give the same folder name are rejected.
+- A study-mode endpoint must receive its listener's C-STOREs. On a shared port, the first endpoint that enables C-STORE takes the operation. A study-mode endpoint behind another such endpoint is rejected.
 - A port served by DCMTK `storescp` (`use_dcmtk_store`) cannot have a study-mode endpoint, because `storescp` runs no pipeline.
+- A study-mode pipeline cannot use a `storage` backend with `content = "dicom_part10"` or `dicom_to_dicomweb`. Both need a single C-STORE instance, which a study run does not have.
 - The `study_*` options are rejected unless `store_unit = "study"`.
 - The sender gets success before the study's pipeline runs, so a later failure cannot reach the sender. Watch `failed/` and the ERROR log.
 - IP rules apply when each association opens. Other policies, such as rate limits, apply once per study.

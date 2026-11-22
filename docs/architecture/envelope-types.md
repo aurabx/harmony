@@ -161,7 +161,9 @@ Some values must never come from a request or a response body. A host path is th
 
 The executor gives the request middleware chain a copy of `RequestInProcess`, so middleware can read the local instance. The backend gets the executor's own copy, so middleware cannot point it at another file. If middleware rewrites the request body, the backend gets no local instance and uses the new body.
 
-`LocalStudyFolder` gives two folders inside the study's claim. `instances_dir()` holds the study's Part 10 instances. `package_dir()` is where middleware may build a package. It survives a failed run, so `dimse_to_jmix` reuses its package on a retry. A body rewrite does not clear `local_study`.
+`LocalStudyFolder` gives two folders inside the study's claim. `instances_dir()` holds the study's Part 10 instances. `package_dir()` is where middleware may build a package. It survives a failed run, so `dimse_to_jmix` reuses its package on a retry. `package_zip()` gives the finished package's ZIP, from the record `dimse_to_jmix` keeps in `package_dir()`. `jmix_backend` streams that file from disk as the body of the study's Store, so a large study is never held in memory.
+
+If middleware rewrites the request body, the backend gets no `local_study`, as it gets no `local_instance`, and sends the new body. `dimse_to_jmix` leaves the body alone for this reason.
 
 `dicom_to_dicomweb` sends the instance, and `dimse_to_jmix` packages the study, as the DIMSE adapter received them. A middleware earlier in the chain that changes `dataset`, such as a `transform` that removes patient tags, does not change what they send. They do not de-identify the instance.
 
