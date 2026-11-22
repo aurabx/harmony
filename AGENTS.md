@@ -345,9 +345,7 @@ storage_dir = "./data/dicom"     # Storage directory (optional)
 - `C-FIND` - Query operations (must enable explicitly)
 - `C-MOVE` - Transfer requests (must enable explicitly)
 - `C-GET` - Direct retrieval (must enable explicitly)
-- `C-STORE` - Store incoming datasets (needs `enable_store = true`)
-
-**Study collection:** Set `store_unit = "study"` (with `enable_store = true`) to run the pipeline once per study instead of once per instance. The DIMSE adapter writes each instance under `<storage>/dimse-studies/<pipeline>/`, answers the C-STORE, and runs the pipeline when the study has been idle for `study_idle_ms` (default 3000). Staging is keyed by a hash of the StudyInstanceUID, peer IP and calling AE title. A study holds at most `study_max_instances` (default 10000); more is refused with 0xA700. A study older than `study_max_age_ms` (default 3600000) is claimed even while busy. A failed run is retried with backoff (`study_retry_base_ms`, default 1000) up to `study_max_attempts` (default 5), then kept in `failed/`. A study run never deletes data: a denied or failed study is kept in `failed/` for an operator. A local `policies` refusal (`AccessDenied`, `RateLimitExceeded`, `MethodDenied`, `ContentTypeDenied`) goes straight to `failed/`; any other failure, including an upstream 401, 403 or 429, is retried first. Only `policies` should raise those errors. `study_idle_ms` must exceed the longest single-instance transfer. `dimse_to_jmix` needs this mode: it packages the study and `jmix_backend` streams the ZIP from disk. DCMTK `storescp` ports cannot use study mode. See docs/adr/0002-dimse-study-collection.md and docs/migrations/20261122-dimse-to-jmix-study-collection.md.
+- `C-STORE` - Store incoming datasets (planned)
 
 ### Complete Pipeline Example
 
@@ -522,16 +520,6 @@ The transform middleware automatically preserves the original `normalized_data` 
 - **wildcards**: Use `*` and `&` for dynamic field matching
 
 See the [Jolt-RS documentation](https://github.com/aurabx/jolt-rs) for complete specification details.
-
-## Working Protocols
-
-- **Operating mode:** Plan and Review
-- **Branches:** feature branch per ticket, gitflow naming (`feature/aura-NNNN-title`)
-- **Worktrees:** yes
-- **Pull requests:** no
-- **Merge target:** main (local merge)
-- **Human review:** plan approval before work; reviews by agents before merge
-- **Handoff:** after verification, with the commit and merge state
 
 <!-- automatic:rules:start -->
 # Working with the Automatic MCP Service
