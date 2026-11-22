@@ -129,6 +129,18 @@ When the pipeline fails, the SCP answers with a failure status. A failure never 
 | A streamed result fails or answers 404 after it started | Failure. Matches already sent stay sent, and the final status is the failure | Failure for that sub-operation |
 | Any other error with no status, such as a missing pipeline | `0xC000` | `0xC000` |
 
+C-STORE answers with these statuses:
+
+| Cause | C-STORE |
+|-------|---------|
+| The pipeline fails with a backend error, such as a `storage` backend write error | `0x0110` Processing failure |
+| The pipeline fails with a timeout | `0xA701` Refused: Out of resources |
+| A `policies` rule denies the client | `0x0124` Refused: Not authorized |
+| A `policies` rate limit refuses the request | `0xA702` Refused: Out of resources |
+| A `store_unit = "study"` study already holds `study_max_instances` instances | `0xA700` Refused: Out of resources |
+| The backend answers a status that is not 2xx, a failing `dicom_status`, or `"success": false` | `0xC000` |
+| Study collection cannot stage the instance, or any other error with no status | `0xC000` |
+
 `src/adapters/dimse/status_mapper.rs` maps HTTP statuses and pipeline errors to DIMSE statuses. The DIMSE adapter then adjusts the result for the operation. PS3.4 defines `0xA701` and `0xA702` only for C-GET and C-MOVE, so a C-FIND gets `0xA700` instead. C-GET and C-MOVE have no `0xA700`, so they get `0xA701` in its place. `0xA801` means "Move Destination unknown" and is defined only for C-MOVE, so a pipeline failure never sends it. It gets `0xC000`.
 
 Only typed signals make an empty result: `DicomObjectNotFound`, or the `dicom_study_not_found` response metadata the `dicom_scu` backend sets when it finds no study to move. A bare HTTP 404 is a failure, because it can also mean a denial (`path_filter` answers 404) or a wrong `base_url`. A query that matches nothing answers 2xx with an empty list. Error text is never read for this, because it can hold remote status codes, ports and instance counts.

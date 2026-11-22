@@ -94,8 +94,9 @@ path_prefix = "/api"          # the backend sends to <path_prefix>/jmix
 
 - The outgoing middleware chain and the store checks now run for each study upload.
 - A failed upload is retried up to `study_max_attempts` times, then kept in `failed/`. It used to be logged and dropped.
-- A denial by a local `policies` middleware deletes the study without a retry. A 401, 403 or 429 from the upstream is retried like any other failure, then kept in `failed/`.
+- An access denial (`AccessDenied`) by the local `policies` middleware deletes the study without a retry. A `policies` rate limit, method or content-type refusal is retried. A 401, 403 or 429 from the upstream is retried like any other failure, then kept in `failed/`.
 - `jmix_backend` streams the ZIP and waits up to 300 seconds for a POST. Set `timeout_secs` on the backend to change it.
 - A study is now keyed by peer as well as StudyInstanceUID. Two senders of one study give two uploads.
 - Policies now run once per study, not once per instance.
+- Each uploaded package stays in `<storage>/jmix-store/`, where `jmix_builder` can serve it. Harmony does not remove old packages yet. Retention is a separate ticket.
 - Studies staged by the old middleware under `jmix-staging/` are not picked up. Resend them, or package them by hand, before you upgrade.

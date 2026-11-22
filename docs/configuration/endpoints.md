@@ -347,17 +347,21 @@ With `store_unit = "study"`, the pipeline runs once for each study, not once for
 3. **Pipeline Execution**: Harmony claims a study when no instance has arrived for `study_idle_ms` and no C-STORE for it is in progress. It also claims a study once its first instance is older than `study_max_age_ms`, even while instances still arrive. A later instance then starts a new study. Harmony moves the claimed study to `.claimed/<claim id>/` and runs the pipeline once, with a `Store` command. Middleware reads the study folder in the process (`local_study`, see [Envelope Types](../architecture/envelope-types.md#in-process-values)). The request body is `{"store_unit": "study", "instance_count": <n>}` and holds no path. Each claim is locked while it runs.
 4. **Outcome**:
    - A successful run removes the claim.
-   - A denial by a local `policies` middleware is final. It deletes the study, which is not retried. A 401, 403 or 429 from the upstream is not a denial: it fails the run like any other error.
+   - An access denial by the local `policies` middleware (`AccessDenied`) is final: the study is deleted and not retried. `policies` raises it for the IP allow and deny rules, for a deny rule of any type other than `rate_limit`, `method` and `content_type`, and when no allow rule matches. A `policies` rate limit, method or content-type refusal fails the run, which is retried and then kept in `failed/`. Only `policies` should raise these four errors (`AccessDenied`, `RateLimitExceeded`, `MethodDenied`, `ContentTypeDenied`). A middleware that raises `AccessDenied` on a study run deletes the study. A 401, 403 or 429 from the upstream is not a denial: it fails the run like any other error.
    - Any other failure keeps the claim and runs it again after `study_retry_base_ms`, then twice as long after each later failure, up to one hour. After `study_max_attempts` failed runs the study moves to `failed/<claim id>/` and Harmony logs an ERROR. Harmony never deletes a study that failed for any other reason.
    - A run stopped by shutdown does not count as an attempt. It runs again after a restart.
 
 Staged and claimed studies are on disk, so a restart resumes them. A staging folder that holds no instance is removed once it is idle. Harmony judges a staging folder empty only after it has moved it into `.claimed/`, so an instance that arrives meanwhile is kept as a claim. Harmony removes a folder by moving it into `done/` first, and clears `done/` at start. Logs name the claim id or staging key and the failure kind and status. They never show a UID or the receiver's error text.
 
+`study_idle_ms` must be longer than the longest transfer of a single instance. A C-STORE counts as in progress only once its data has fully arrived, so a slow instance that takes longer than the idle time can land after its study was claimed. It then starts a new study.
+
+Each uploaded package stays in `<storage>/jmix-store/`, where `jmix_builder` can serve it. Harmony does not remove old packages yet. Retention is a separate ticket.
+
 Rules:
 
 - `store_unit = "study"` needs `enable_store = true`.
 - A pipeline can have one study-mode endpoint. Two study pipelines whose names give the same folder name are rejected.
-- A study-mode endpoint must receive its listener's C-STOREs. On a shared port, the first endpoint that enables C-STORE takes the operation. A study-mode endpoint behind another such endpoint is rejected.
+- A study-mode endpoint must be the only endpoint on its listener (`bind_addr` and `port`) that enables C-STORE. Otherwise the config is rejected.
 - A port served by DCMTK `storescp` (`use_dcmtk_store`) cannot have a study-mode endpoint, because `storescp` runs no pipeline.
 - A study-mode pipeline cannot use a `storage` backend with `content = "dicom_part10"` or `dicom_to_dicomweb`. Both need a single C-STORE instance, which a study run does not have.
 - The `study_*` options are rejected unless `store_unit = "study"`.
