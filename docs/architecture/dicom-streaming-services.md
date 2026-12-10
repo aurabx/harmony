@@ -30,7 +30,6 @@ aet = "REMOTE_PACS"              # Remote AE Title
 host = "pacs.example.com"        # PACS hostname
 port = 4242                       # PACS port
 local_aet = "HARMONY_SCU"        # Local AE Title
-dimse_retrieve_mode = "get"      # "get" (C-GET) or "find" (C-FIND)
 use_tls = false                   # Enable TLS (default: false)
 allowed_operations = ["get"]     # Operations this backend runs (default: get, find, store)
 ```
