@@ -54,6 +54,9 @@ host = "localhost"            # PACS host
 port = 4242                   # PACS port
 local_aet = "HARMONY_STREAM"  # Our AE Title
 use_tls = false
+# Run only C-GET. Without this, any HTTP client could pick C-FIND or C-STORE
+# with the x-dimse-op header.
+allowed_operations = ["get"]
 
 # HTTP Endpoint (will be extended to http_streaming in future)
 [endpoints.http_api]

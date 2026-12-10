@@ -147,6 +147,9 @@ host = "pacs.hospital.org"
 port = 4242
 local_aet = "RECEIVER_SCU"
 use_tls = true
+# Run only C-STORE, to forward instances. Without this, any HTTP client could
+# pick C-FIND or C-GET against the remote PACS with the x-dimse-op header.
+allowed_operations = ["store"]
 
 # Pipeline: HTTP Request → Stream from Proxy A → Forward to PACS
 [pipelines.receiver_bridge]
