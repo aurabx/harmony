@@ -569,9 +569,7 @@ impl DicomScuBackend {
                                 }
                             };
                             if !any {
-                                // Study not found - set error in normalized_data
-                                envelope.normalized_data =
-                                    Some(serde_json::json!({"error": "Study not found"}));
+                                envelope.normalized_data = Some(study_not_found_response());
                                 // Mark to skip further backend processing
                                 envelope
                                     .request_details
@@ -1007,6 +1005,23 @@ impl DicomScuBackend {
                                     return Ok(DimseOutcome::without_folder(envelope.clone()));
                                 }
                             }
+                        }
+
+                        if file_count == 0 {
+                            // The SCU returns an error for a C-GET that failed or
+                            // refused every instance, so an empty success means no
+                            // instance matched the query.
+                            if is_fs_backend {
+                                if let Err(e) = fs::remove_dir(&folder_path) {
+                                    tracing::warn!(
+                                        "Cannot remove empty C-GET folder {}: {}",
+                                        folder_path.display(),
+                                        e
+                                    );
+                                }
+                            }
+                            envelope.normalized_data = Some(study_not_found_response());
+                            return Ok(DimseOutcome::without_folder(envelope.clone()));
                         }
 
                         if is_fs_backend {
@@ -1533,6 +1548,17 @@ pub(crate) fn resolve_dimse_op(
 /// for a retrieve that matches nothing.
 pub const STUDY_NOT_FOUND_METADATA_KEY: &str = "dicom_study_not_found";
 
+/// The `error` value that marks a retrieve which matched no study.
+const STUDY_NOT_FOUND_ERROR: &str = "Study not found";
+
+/// The backend response for a C-GET or C-MOVE that matched no study.
+///
+/// `backend_response_status` maps it to 404 with the
+/// `STUDY_NOT_FOUND_METADATA_KEY` mark.
+fn study_not_found_response() -> Value {
+    serde_json::json!({ "error": STUDY_NOT_FOUND_ERROR })
+}
+
 /// The HTTP status and response metadata for a `dicom_scu` result body.
 ///
 /// "Study not found" is 404, `"success": false` or any other error is 500,
@@ -1544,7 +1570,7 @@ fn backend_response_status(normalized: Option<&Value>) -> (u16, Option<HashMap<S
         return (200, None);
     };
     if let Some(error) = normalized.get("error") {
-        if error.as_str() == Some("Study not found") {
+        if error.as_str() == Some(STUDY_NOT_FOUND_ERROR) {
             let metadata =
                 HashMap::from([(STUDY_NOT_FOUND_METADATA_KEY.to_string(), "true".to_string())]);
             return (404, Some(metadata));
