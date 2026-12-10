@@ -14,6 +14,7 @@ use crate::globals::get_storage;
 use crate::models::middleware::types::dicomweb_to_dicom::{
     StowPartResult, STOW_FAILURE_CANNOT_UNDERSTAND, STOW_FAILURE_PROCESSING,
 };
+use crate::models::middleware::AccessDenied;
 use crate::router::route_config::RouteConfig;
 use crate::utils::Error;
 use dicom_json_tool as djt;
@@ -136,6 +137,8 @@ impl ServiceType for DicomScuBackend {
             }
         }
 
+        parse_allowed_operations(options, "dicom_scu", DICOM_SCU_OPERATIONS)?;
+
         Ok(())
     }
 
@@ -213,7 +216,14 @@ impl ServiceHandler<Value> for DicomScuBackend {
         let outcome = self
             .handle_backend_request(&mut envelope, options)
             .await
-            .map_err(|e| Error::from(format!("dicom_scu backend request failed: {}", e)))?;
+            .map_err(|e| {
+                // A refusal stays typed so the executor can answer 403.
+                if e.downcast_ref::<AccessDenied>().is_some() {
+                    e
+                } else {
+                    Error::from(format!("dicom_scu backend request failed: {}", e))
+                }
+            })?;
         let envelope = outcome.envelope;
 
         let (status, metadata) = backend_response_status(envelope.normalized_data.as_ref());
@@ -366,14 +376,14 @@ impl DicomScuBackend {
         let normalized_op = resolve_dimse_op(&envelope, options);
 
         // Validate the resolved operation
-        let valid_ops = ["echo", "find", "get", "move", "store"];
-        if !valid_ops.contains(&normalized_op.as_str()) {
+        if !DICOM_SCU_OPERATIONS.contains(&normalized_op.as_str()) {
             return Err(Error::from(format!(
                 "Invalid DIMSE operation: '{}'. Valid operations are: {}",
                 normalized_op,
-                valid_ops.join(", ")
+                DICOM_SCU_OPERATIONS.join(", ")
             )));
         }
+        check_operation_allowed(&normalized_op, options, "dicom_scu", DICOM_SCU_OPERATIONS)?;
 
         let mut retrieved_folder: Option<PathBuf> = None;
         let result = match normalized_op.as_str() {
@@ -1542,6 +1552,120 @@ pub(crate) fn resolve_dimse_op(
         .unwrap_or_else(|| "get".to_string())
 }
 
+/// Backend option that limits which DIMSE operations a DICOM backend runs.
+///
+/// The client can name the operation with the `x-dimse-op` header, and
+/// `dicom_scu` also reads it from the request path. Without this option a
+/// route meant for C-STORE would also run C-FIND or C-GET (AURA-2757).
+pub(crate) const ALLOWED_OPERATIONS_OPTION: &str = "allowed_operations";
+
+/// Operations the `dicom_scu` backend can run.
+pub(crate) const DICOM_SCU_OPERATIONS: &[&str] = &["echo", "find", "get", "move", "store"];
+
+/// Reads the `allowed_operations` backend option.
+///
+/// Returns `None` when the option is absent, which allows every operation in
+/// `supported`. Otherwise returns the lower-cased names. Errors when the value
+/// is not an array of strings, is empty, or names an operation outside
+/// `supported`. `service` names the backend in the error.
+pub(crate) fn parse_allowed_operations(
+    options: &HashMap<String, Value>,
+    service: &str,
+    supported: &[&str],
+) -> Result<Option<Vec<String>>, ConfigError> {
+    let Some(value) = options.get(ALLOWED_OPERATIONS_OPTION) else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| ConfigError::InvalidEndpoint {
+        name: service.to_string(),
+        reason,
+    };
+
+    let items = value.as_array().ok_or_else(|| {
+        invalid(format!(
+            "{} must be an array of operation names",
+            ALLOWED_OPERATIONS_OPTION
+        ))
+    })?;
+    if items.is_empty() {
+        return Err(invalid(format!(
+            "{} must name at least one operation. Supported: {}",
+            ALLOWED_OPERATIONS_OPTION,
+            supported.join(", ")
+        )));
+    }
+
+    items
+        .iter()
+        .map(|item| {
+            let name = item.as_str().ok_or_else(|| {
+                invalid(format!(
+                    "{} entries must be strings",
+                    ALLOWED_OPERATIONS_OPTION
+                ))
+            })?;
+            let op = name.trim().to_lowercase();
+            if supported.contains(&op.as_str()) {
+                Ok(op)
+            } else {
+                Err(invalid(format!(
+                    "{} names an unsupported operation '{}'. Supported: {}",
+                    ALLOWED_OPERATIONS_OPTION,
+                    name,
+                    supported.join(", ")
+                )))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// The operations a DICOM backend service can run, or `None` for a service
+/// that does not read `allowed_operations`.
+///
+/// `service` is the backend's `service` value. `dicom` is the legacy name of
+/// `dicom_scu`.
+pub(crate) fn supported_operations(service: &str) -> Option<&'static [&'static str]> {
+    match service.to_lowercase().as_str() {
+        "dicom_scu" | "dicom" => Some(DICOM_SCU_OPERATIONS),
+        "dicom_scu_streaming" => Some(super::dicom_scu_streaming::STREAMING_OPERATIONS),
+        _ => None,
+    }
+}
+
+/// Refuses an operation that the backend's `allowed_operations` does not list.
+///
+/// `op` is the resolved, lower-cased operation. The check runs whatever chose
+/// the operation: the `Command`, the `x-dimse-op` header, the path or a
+/// default. A refusal is `AccessDenied`, which the HTTP adapter answers with
+/// 403 and a DIMSE study run does not retry. An invalid option refuses every
+/// request, so a config that bypassed validation cannot widen access.
+pub(crate) fn check_operation_allowed(
+    op: &str,
+    options: &HashMap<String, Value>,
+    service: &str,
+    supported: &[&str],
+) -> Result<(), Error> {
+    let allowed = parse_allowed_operations(options, service, supported)
+        .map_err(|e| Error::from(format!("{}: invalid backend options: {:?}", service, e)))?;
+    match allowed {
+        Some(list) if !list.iter().any(|allowed_op| allowed_op == op) => {
+            warn!(
+                "{}: refused DIMSE operation '{}'; {} allows: {}",
+                service,
+                op,
+                ALLOWED_OPERATIONS_OPTION,
+                list.join(", ")
+            );
+            Err(Box::new(AccessDenied(format!(
+                "{}: operation '{}' is not allowed by this backend",
+                service, op
+            ))))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Response metadata key the `dicom_scu` backend sets to `"true"` when a
 /// C-MOVE found no study to move. Its HTTP status is then 404. The DIMSE
 /// adapter answers this with Success and zero sub-operations, as PS3.4 does
@@ -2058,6 +2182,137 @@ mod tests {
             Value::String("move".to_string()),
         );
         assert_eq!(resolve_dimse_op(&env, &options), "move");
+    }
+
+    // ── allowed_operations (AURA-2757) ────────────────────────────────────────
+
+    fn allowed(ops: &[&str]) -> HashMap<String, Value> {
+        let mut options = opts();
+        options.insert(
+            ALLOWED_OPERATIONS_OPTION.to_string(),
+            serde_json::json!(ops),
+        );
+        options
+    }
+
+    fn validation_reason(options: &HashMap<String, Value>) -> String {
+        match parse_allowed_operations(options, "dicom_scu", DICOM_SCU_OPERATIONS) {
+            Err(ConfigError::InvalidEndpoint { reason, .. }) => reason,
+            other => panic!("expected InvalidEndpoint, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn allowed_operations_absent_allows_every_operation() {
+        assert_eq!(
+            parse_allowed_operations(&opts(), "dicom_scu", DICOM_SCU_OPERATIONS).unwrap(),
+            None
+        );
+        for op in DICOM_SCU_OPERATIONS {
+            check_operation_allowed(op, &opts(), "dicom_scu", DICOM_SCU_OPERATIONS)
+                .unwrap_or_else(|e| panic!("{} refused without the option: {}", op, e));
+        }
+    }
+
+    #[test]
+    fn allowed_operations_are_lower_cased() {
+        assert_eq!(
+            parse_allowed_operations(
+                &allowed(&["Store", " FIND "]),
+                "dicom_scu",
+                DICOM_SCU_OPERATIONS
+            )
+            .unwrap(),
+            Some(vec!["store".to_string(), "find".to_string()])
+        );
+    }
+
+    #[test]
+    fn allowed_operations_rejects_bad_values() {
+        let mut not_array = opts();
+        not_array.insert(
+            ALLOWED_OPERATIONS_OPTION.to_string(),
+            Value::String("store".to_string()),
+        );
+        assert!(validation_reason(&not_array).contains("must be an array"));
+
+        assert!(validation_reason(&allowed(&[])).contains("at least one operation"));
+
+        let mut not_string = opts();
+        not_string.insert(
+            ALLOWED_OPERATIONS_OPTION.to_string(),
+            serde_json::json!([1]),
+        );
+        assert!(validation_reason(&not_string).contains("must be strings"));
+
+        assert!(validation_reason(&allowed(&["store", "delete"]))
+            .contains("unsupported operation 'delete'"));
+    }
+
+    #[test]
+    fn validate_rejects_invalid_allowed_operations() {
+        let err = unreachable_scu_backend()
+            .validate(&allowed(&["scan"]))
+            .expect_err("an unknown operation must fail validation");
+        assert!(format!("{:?}", err).contains("unsupported operation 'scan'"));
+    }
+
+    #[test]
+    fn operation_outside_the_list_is_access_denied() {
+        let err = check_operation_allowed(
+            "get",
+            &allowed(&["store"]),
+            "dicom_scu",
+            DICOM_SCU_OPERATIONS,
+        )
+        .expect_err("get must be refused on a store-only backend");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
+        check_operation_allowed(
+            "store",
+            &allowed(&["store"]),
+            "dicom_scu",
+            DICOM_SCU_OPERATIONS,
+        )
+        .expect("store is allowed");
+    }
+
+    #[tokio::test]
+    async fn header_cannot_run_an_operation_the_backend_does_not_allow() {
+        // POST /store with `x-dimse-op: get` on a store-only backend. The
+        // backend refuses before it opens an association: the port is
+        // unreachable, so any connection attempt would fail differently.
+        let mut env = make_envelope("/store");
+        with_header(&mut env, "x-dimse-op", "get");
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &allowed(&["store"]))
+            .await
+            .expect_err("a header-chosen C-GET must be refused");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn path_cannot_run_an_operation_the_backend_does_not_allow() {
+        let mut env = make_envelope("/find");
+        with_meta(&mut env, "path", "find");
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &allowed(&["store", "echo"]))
+            .await
+            .expect_err("a path-chosen C-FIND must be refused");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn command_cannot_run_an_operation_the_backend_does_not_allow() {
+        let mut env = make_envelope("/store");
+        env.command = Some(Command::new(Operation::Retrieve));
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &allowed(&["store"]))
+            .await
+            .expect_err("a Command-chosen C-GET must be refused");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
     }
 
     // ── C-STORE request bodies ───────────────────────────────────────────────

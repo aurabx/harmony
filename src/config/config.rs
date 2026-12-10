@@ -1180,6 +1180,11 @@ impl Config {
 
     fn validate_backends(&self) -> Result<(), ConfigError> {
         for (name, backend) in &self.backends {
+            // Checked before any skip below. A backend that fails `validate`
+            // only logs a WARN, which would leave a broken operation limit
+            // loaded and failing every request (AURA-2757).
+            Self::validate_allowed_operations(name, backend)?;
+
             // Skip validation for backends with unresolved targets
             if self.unresolved_backends.contains(name) {
                 tracing::debug!("Skipping validation for unresolved backend '{}'", name);
@@ -1221,6 +1226,31 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Rejects an invalid `allowed_operations` option on a DICOM backend.
+    ///
+    /// The option limits which DIMSE operations a client can run, so a
+    /// mistake in it fails the load instead of being skipped.
+    fn validate_allowed_operations(
+        name: &str,
+        backend: &crate::models::backends::backends::Backend,
+    ) -> Result<(), ConfigError> {
+        use crate::models::services::types::dicom::{
+            parse_allowed_operations, supported_operations,
+        };
+        let Some(supported) = supported_operations(&backend.service) else {
+            return Ok(());
+        };
+        let options = backend.options.as_ref().unwrap_or(&DEFAULT_OPTIONS);
+        match parse_allowed_operations(options, &backend.service, supported) {
+            Ok(_) => Ok(()),
+            Err(ConfigError::InvalidEndpoint { reason, .. }) => Err(ConfigError::InvalidBackend {
+                name: name.to_string(),
+                reason,
+            }),
+            Err(other) => Err(other),
+        }
     }
 
     /// Rejects middleware instances that cannot be built from their options.

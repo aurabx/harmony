@@ -33,6 +33,24 @@ impl std::fmt::Display for PipelineError {
 
 impl std::error::Error for PipelineError {}
 
+/// Wraps an error from a backend call as a `PipelineError`.
+///
+/// A backend that refuses a request by its own configuration raises
+/// `AccessDenied`, for example a DICOM backend whose `allowed_operations`
+/// does not list the requested operation. That error stays typed, so the
+/// HTTP adapter answers 403 and a DIMSE study run does not retry it. Any
+/// other error goes to `other`, which builds the `BackendError`.
+fn backend_call_error(error: Error, other: impl FnOnce(Error) -> PipelineError) -> PipelineError {
+    if error
+        .downcast_ref::<crate::models::middleware::AccessDenied>()
+        .is_some()
+    {
+        PipelineError::MiddlewareError(error)
+    } else {
+        other(error)
+    }
+}
+
 /// A request body that the request-side middleware chain wrote to
 /// `original_data` in place of the bytes the endpoint received.
 #[derive(Debug, PartialEq)]
@@ -255,7 +273,9 @@ impl PipelineExecutor {
                     )
                     .await
                     .map_err(|e| {
-                        PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        backend_call_error(e, |e| {
+                            PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        })
                     })?
             }
             "http_streaming_backend" => {
@@ -275,7 +295,9 @@ impl PipelineExecutor {
                     )
                     .await
                     .map_err(|e| {
-                        PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        backend_call_error(e, |e| {
+                            PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        })
                     })?
             }
             _ => {
@@ -1070,7 +1092,9 @@ impl PipelineExecutor {
                     )
                     .await
                     .map_err(|e| {
-                        PipelineError::BackendError(format!("Backend request failed: {:?}", e))
+                        backend_call_error(e, |e| {
+                            PipelineError::BackendError(format!("Backend request failed: {:?}", e))
+                        })
                     })?;
 
                 return Ok(response);
@@ -1194,6 +1218,32 @@ mod tests {
 
         let err = PipelineError::BackendError("backend failed".to_string());
         assert_eq!(err.to_string(), "Backend error: backend failed");
+    }
+
+    #[test]
+    fn backend_refusal_stays_typed_and_answers_403() {
+        let refusal: Error = Box::new(crate::models::middleware::AccessDenied(
+            "dicom_scu: operation 'get' is not allowed by this backend".to_string(),
+        ));
+        let err = backend_call_error(refusal, |_| panic!("a refusal is not a BackendError"));
+        assert!(matches!(err, PipelineError::MiddlewareError(_)), "{}", err);
+        assert_eq!(
+            crate::adapters::http::router::map_pipeline_error_to_status(&err),
+            axum::http::StatusCode::FORBIDDEN
+        );
+
+        let failure: Error = Error::from("connection refused");
+        let err = backend_call_error(failure, |e| {
+            PipelineError::BackendError(format!("Backend request failed: {}", e))
+        });
+        assert_eq!(
+            err.to_string(),
+            "Backend error: Backend request failed: connection refused"
+        );
+        assert_eq!(
+            crate::adapters::http::router::map_pipeline_error_to_status(&err),
+            axum::http::StatusCode::BAD_GATEWAY
+        );
     }
 
     #[test]

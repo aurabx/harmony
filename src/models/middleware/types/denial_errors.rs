@@ -40,13 +40,16 @@ pub struct ContentTypeDenied(pub String);
 #[error("Rate limit exceeded: {0}")]
 pub struct RateLimitExceeded(pub String);
 
-/// Access forbidden error for middleware
+/// Access forbidden error for middleware and backends
 ///
 /// Returns HTTP 403 Forbidden. `policies` raises it for the IP allow and
 /// deny rules, for any deny rule other than `rate_limit`, `method` and
-/// `content_type`, and when no allow rule matches.
+/// `content_type`, and when no allow rule matches. The `dicom_scu` and
+/// `dicom_scu_streaming` backends raise it for an operation their
+/// `allowed_operations` option does not list.
 ///
-/// Only the `policies` middleware should raise this. On a DIMSE study run
+/// Only those raise this, because each refusal is fixed by configuration
+/// and a retry cannot succeed. On a DIMSE study run
 /// (`store_unit = "study"`) it moves the study to `failed/` without a retry
 /// (ADR 0002).
 #[derive(Debug, Error)]

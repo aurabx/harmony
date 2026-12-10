@@ -2,7 +2,7 @@
 title: DICOM, Storage, and Echo Backends
 description: Configuration for the DICOM SCU, storage, and echo backends.
 status: active
-updated: 2026-11-22
+updated: 2026-12-10
 type: Configuration
 related:
   - configuration/backends.md
@@ -18,7 +18,8 @@ A DICOM DIMSE backend for connecting to remote DICOM PACS via C-ECHO/C-FIND/C-MO
 
 **Service behavior**:
 - Converts `RequestEnvelope` to DICOM DIMSE operations (SCU - outgoing requests)
-- Uses `resolve_operation()` to determine the DIMSE action: Query→C-FIND, Retrieve→C-GET/C-MOVE, Store→C-STORE, Ping→C-ECHO. Falls back to path-based detection if no Command is set. See [commands.md](../architecture/commands.md).
+- Uses `resolve_operation()` to determine the DIMSE action: Query→C-FIND, Retrieve→C-GET/C-MOVE, Store→C-STORE, Ping→C-ECHO. If no Command is set, it reads the `x-dimse-op` header, then the request path, then `dimse_retrieve_mode`. See [commands.md](../architecture/commands.md).
+- Runs only the operations that `allowed_operations` lists, when it is set. See [Limiting operations](#limiting-operations).
 - Communicates with remote DICOM nodes using AE titles
 - Converts DICOM responses back to `ResponseEnvelope`
 - Supports C-ECHO, C-FIND, C-MOVE, C-GET, C-STORE operations
@@ -45,6 +46,7 @@ use_tls = false
   - `"get"` (C-GET): Direct image retrieval, works without PACS-side AE configuration
   - `"move"` (C-MOVE): Requires PACS to know SCU's AE title and network address
 - `use_tls` (boolean, optional): Enable TLS encryption (default: false)
+- `allowed_operations` (array of strings, optional): The operations this backend runs. Values: `echo`, `find`, `get`, `move`, `store`. Default: all of them. See [Limiting operations](#limiting-operations).
 - `incoming_store_port` (integer, optional): Port for C-STORE SCP when using C-MOVE
 - `persistent_store_scp` (boolean, optional): Keep persistent C-STORE SCP listening
 
@@ -71,6 +73,42 @@ use_tls = false
 - `C-MOVE`: Request dataset transfer
 - `C-GET`: Retrieve datasets
 - `C-STORE`: Send one instance to the PACS per request
+
+**Limiting operations**:
+
+An HTTP client can choose the operation. It can send an `x-dimse-op` header or
+use a path such as `/find`. Without a limit, a route meant for C-STORE also
+runs C-FIND and C-GET against the PACS, and returns what they find.
+
+Set `allowed_operations` to the operations the route needs:
+
+```toml
+[backends.pacs_store_only.options]
+aet = "ORTHANC"
+host = "pacs.example.com"
+port = 4242
+allowed_operations = ["store"]
+```
+
+The backend checks the operation after it works it out, whatever chose it: the
+`Command`, the header, the path or `dimse_retrieve_mode`. It refuses any other
+operation before it contacts the PACS. An HTTP client gets 403 Forbidden. A
+`dicom_scp` endpoint in front of the backend answers the sending device with a
+refused status, and a study run does not retry it.
+
+The config fails to load, and a hot reload is rejected, when
+`allowed_operations` is not an array of strings, is empty, or names an unknown
+operation.
+
+Allowing `move` also lets the backend send the PACS a C-FIND, to find the
+study before it moves it. Without `persistent_store_scp`, a C-MOVE can fall
+back to a C-GET of the same study. Both stay inside the study the client asked
+to move. Use separate backends for routes that
+need different operations. Several backends can point at the same PACS.
+
+Set this on every DICOM backend that an untrusted client can reach. It limits
+what a client can ask for. It does not check who the client is. Use
+authentication middleware for that.
 
 **C-STORE request body**:
 

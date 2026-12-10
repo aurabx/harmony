@@ -1518,9 +1518,11 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
     }
 }
 
-/// Whether `error` is a refusal by the local `policies` middleware.
+/// Whether `error` is a refusal by local configuration.
 ///
-/// `policies` is the only code that raises these four errors. A retry of
+/// The `policies` middleware raises these four errors. A DICOM backend also
+/// raises `AccessDenied` for an operation its `allowed_operations` does not
+/// list. Nothing else raises them. A retry of
 /// the same study would meet the same refusal, so such a run skips its
 /// retries and moves the study to `failed/`. Nothing deletes the study.
 /// A status that a backend returns, even 401, 403 or 429, is not a refusal

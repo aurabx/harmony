@@ -11,7 +11,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
 
-use super::dicom::{remote_node_label, STORE_FAILED_MESSAGE};
+use super::dicom::{
+    check_operation_allowed, parse_allowed_operations, remote_node_label, STORE_FAILED_MESSAGE,
+};
 use super::dicom_store_body::part10_from_store_body;
 use crate::router::route_config::RouteConfig;
 use crate::utils::Error;
@@ -26,6 +28,9 @@ use tracing::{debug, info, warn};
 const TRANSFER_SYNTAX_HEADER: &str = "x-dicom-transfer-syntax";
 const SOP_CLASS_UID_HEADER: &str = "x-dicom-sop-class-uid";
 const SOP_INSTANCE_UID_HEADER: &str = "x-dicom-sop-instance-uid";
+
+/// Operations the `dicom_scu_streaming` backend can run.
+pub(crate) const STREAMING_OPERATIONS: &[&str] = &["get", "find", "store"];
 
 /// DICOM SCU (Service Class User) streaming backend configuration
 ///
@@ -409,6 +414,7 @@ impl ServiceType for DicomScuStreamingBackend {
         // Validate remote connection parameters
         self.create_remote_node(options)?;
         Self::storage_transfer_syntaxes(options)?;
+        parse_allowed_operations(options, "dicom_scu_streaming", STREAMING_OPERATIONS)?;
         Ok(())
     }
 
@@ -535,6 +541,15 @@ impl StreamingBackend for DicomScuStreamingBackend {
         let scu = DimseScu::new(dimse_config);
 
         let op_normalized = Self::resolve_streaming_op(&envelope)?;
+        // An unsupported operation keeps its own error in the dispatch below.
+        if STREAMING_OPERATIONS.contains(&op_normalized.as_str()) {
+            check_operation_allowed(
+                &op_normalized,
+                options,
+                "dicom_scu_streaming",
+                STREAMING_OPERATIONS,
+            )?;
+        }
 
         // A store body holds a whole instance and has no query in it, so it
         // is not parsed for query parameters.
@@ -1924,5 +1939,105 @@ mod tests {
         let err = DicomScuStreamingBackend::resolve_streaming_op(&env).unwrap_err();
         let msg = format!("{:?}", err);
         assert!(msg.contains("target_details.metadata.dimse_op"), "{}", msg);
+    }
+
+    // ── allowed_operations (AURA-2757) ───────────────────────────────────────
+
+    /// Options for a backend on a free local port with nothing listening, so
+    /// a request the check fails to refuse cannot reach a real PACS.
+    fn store_only_options() -> HashMap<String, serde_json::Value> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let port = listener.local_addr().expect("local address").port();
+        drop(listener);
+        make_options(&[
+            ("aet", serde_json::json!("REMOTE")),
+            ("host", serde_json::json!("127.0.0.1")),
+            ("port", serde_json::json!(port)),
+            ("allowed_operations", serde_json::json!(["store"])),
+        ])
+    }
+
+    fn query_envelope(headers: HashMap<String, String>) -> RequestEnvelope<Vec<u8>> {
+        RequestEnvelope::builder()
+            .method("POST".to_string())
+            .uri("/store".to_string())
+            .headers(headers)
+            .original_data(serde_json::to_vec(&serde_json::json!({})).unwrap())
+            .build()
+            .expect("build envelope")
+    }
+
+    #[tokio::test]
+    async fn header_cannot_run_get_on_a_store_only_backend() {
+        let mut headers = HashMap::new();
+        headers.insert("x-dimse-op".to_string(), "get".to_string());
+
+        let result = make_backend(None, None, None)
+            .backend_outgoing_stream(query_envelope(headers), &store_only_options())
+            .await;
+        let err = result.err().expect("a header-chosen C-GET must be refused");
+        assert!(
+            err.downcast_ref::<crate::models::middleware::AccessDenied>()
+                .is_some(),
+            "{}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn default_get_is_refused_on_a_store_only_backend() {
+        // No Command and no header falls back to C-GET, which the list must
+        // also cover.
+        let result = make_backend(None, None, None)
+            .backend_outgoing_stream(query_envelope(HashMap::new()), &store_only_options())
+            .await;
+        let err = result.err().expect("the default C-GET must be refused");
+        assert!(
+            err.downcast_ref::<crate::models::middleware::AccessDenied>()
+                .is_some(),
+            "{}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn command_cannot_run_find_on_a_store_only_backend() {
+        let mut envelope = query_envelope(HashMap::new());
+        envelope.command = Some(Command::new(Operation::Query));
+
+        let result = make_backend(None, None, None)
+            .backend_outgoing_stream(envelope, &store_only_options())
+            .await;
+        let err = result
+            .err()
+            .expect("a Command-chosen C-FIND must be refused");
+        assert!(
+            err.downcast_ref::<crate::models::middleware::AccessDenied>()
+                .is_some(),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn validate_rejects_operations_the_streaming_backend_cannot_run() {
+        let backend = make_backend(None, None, None);
+        let mut options = store_only_options();
+        options.insert(
+            "allowed_operations".to_string(),
+            serde_json::json!(["move"]),
+        );
+
+        let err = backend
+            .validate(&options)
+            .expect_err("move is not a streaming operation");
+        assert!(
+            format!("{:?}", err).contains("unsupported operation 'move'"),
+            "{:?}",
+            err
+        );
+        backend
+            .validate(&store_only_options())
+            .expect("store is a streaming operation");
     }
 }

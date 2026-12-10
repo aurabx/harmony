@@ -2,7 +2,7 @@
 title: DICOM Streaming Services
 description: The endpoint and backend services that take part in DICOM streaming.
 status: active
-updated: 2026-11-08
+updated: 2026-12-10
 type: Architecture
 related:
   - architecture/dicom-streaming.md
@@ -32,6 +32,7 @@ port = 4242                       # PACS port
 local_aet = "HARMONY_SCU"        # Local AE Title
 dimse_retrieve_mode = "get"      # "get" (C-GET) or "find" (C-FIND)
 use_tls = false                   # Enable TLS (default: false)
+allowed_operations = ["get"]     # Operations this backend runs (default: get, find, store)
 ```
 
 **Operations:**
@@ -43,6 +44,19 @@ use_tls = false                   # Enable TLS (default: false)
 - **C-FIND**: Queries only (metadata). Instances yielded as query results.
 - **C-STORE**: Sends one instance to the PACS per request. See
   [C-STORE requests](#c-store-requests).
+
+##### Limiting operations
+
+The backend takes the operation from the `Command`. Without one, it reads the
+`x-dimse-op` header, and defaults to C-GET. Any HTTP client can send that
+header, so a route meant for C-STORE would also run C-GET and C-FIND.
+
+`allowed_operations` lists the operations the backend runs: `get`, `find` and
+`store`. When it is unset, all three run. The backend refuses any other
+operation before it contacts the PACS. An HTTP client gets 403 Forbidden. The
+config fails to load when the list is empty or names another operation. See
+[Limiting operations](../configuration/backends-dicom-storage.md#limiting-operations)
+for `dicom_scu`, which works the same way.
 
 ##### C-STORE requests
 
