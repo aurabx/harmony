@@ -2,7 +2,7 @@
 title: DIMSE Integration
 description: How to use DICOM DIMSE SCU and SCP services, including C-ECHO, C-FIND, C-MOVE, and C-GET.
 status: active
-updated: 2026-11-22
+updated: 2026-12-10
 type: Integration
 ---
 
@@ -86,6 +86,7 @@ use_tls = false
 - `C-FIND`: Query remote DICOM node for studies/series/images
 - `C-MOVE`: Request remote node to move datasets
 - `C-GET`: Retrieve datasets from the remote node
+  - A C-GET that ends with Success and no instance means nothing matched. The backend answers HTTP 404 with `{"error": "Study not found"}` and the `dicom_study_not_found` metadata. A C-GET that receives no instance and ends with a warning status, or whose instances this SCU had to refuse, is a failure. It answers HTTP 500.
 - `C-STORE`: Send one instance to the remote node per request
 
 `dicom` is a legacy alias of `dicom_scu`. It works on backends only, and the validator rejects it on endpoints. See
@@ -124,7 +125,7 @@ When the pipeline fails, the SCP answers with a failure status. A failure never 
 | Backend answers HTTP 401 or 403, or a `policies` rule denies the client | `0x0124` Refused: Not authorized | `0x0124` |
 | Backend answers HTTP 2xx, but the body has `"success": false` at the top level | `0x0110` | `0x0110` |
 | Middleware raises `DicomObjectNotFound` | `0x0000` Success, no matches | `0x0000` Success, zero sub-operations |
-| The `dicom_scu` backend finds no study for a C-MOVE | Not applicable | `0x0000` Success, zero sub-operations |
+| The `dicom_scu` backend finds no study for a C-MOVE, or its C-GET receives no instance | Not applicable | `0x0000` Success, zero sub-operations |
 | Backend answers HTTP 404 or 410 for any other reason | `0xC000` | `0xC000` |
 | A streamed result fails or answers 404 after it started | Failure. Matches already sent stay sent, and the final status is the failure | Failure for that sub-operation |
 | Any other error with no status, such as a missing pipeline | `0xC000` | `0xC000` |
@@ -143,7 +144,7 @@ C-STORE answers with these statuses:
 
 `src/adapters/dimse/status_mapper.rs` maps HTTP statuses and pipeline errors to DIMSE statuses. The DIMSE adapter then adjusts the result for the operation. PS3.4 defines `0xA701` and `0xA702` only for C-GET and C-MOVE, so a C-FIND gets `0xA700` instead. C-GET and C-MOVE have no `0xA700`, so they get `0xA701` in its place. `0xA801` means "Move Destination unknown" and is defined only for C-MOVE, so a pipeline failure never sends it. It gets `0xC000`.
 
-Only typed signals make an empty result: `DicomObjectNotFound`, or the `dicom_study_not_found` response metadata the `dicom_scu` backend sets when it finds no study to move. A bare HTTP 404 is a failure, because it can also mean a denial (`path_filter` answers 404) or a wrong `base_url`. A query that matches nothing answers 2xx with an empty list. Error text is never read for this, because it can hold remote status codes, ports and instance counts.
+Only typed signals make an empty result: `DicomObjectNotFound`, or the `dicom_study_not_found` response metadata the `dicom_scu` backend sets when it finds no study to retrieve. A bare HTTP 404 is a failure, because it can also mean a denial (`path_filter` answers 404) or a wrong `base_url`. A query that matches nothing answers 2xx with an empty list. Error text is never read for this, because it can hold remote status codes, ports and instance counts.
 
 The SCP sends C-MOVE requests to the pipeline as retrievals, so C-GET and C-MOVE share their codes. A C-MOVE to a destination AE title that is not in the SCP's AE table still gets `0xA801` before the pipeline runs. When every sub-operation fails, C-GET and C-MOVE answer `0xA702`. When some succeed and some fail, they answer `0xB000`.
 

@@ -371,6 +371,34 @@ impl Middleware for JmixBuilderMiddleware {
             None => return Ok(envelope),
         };
 
+        if !folder_has_files(&folder_path) {
+            // The dicom_scu backend reports a C-GET that matched nothing as
+            // 404 with no folder. A reported success with an empty folder
+            // means the retrieve did not deliver what the PACS said it holds
+            // (for example a C-MOVE after its C-FIND preflight found the
+            // study), so it is a gateway failure, not a missing study.
+            tracing::warn!(
+                "📦 JMIX Builder: {} retrieve reported success but delivered no files",
+                operation
+            );
+            let body = serde_json::json!({ "error": EMPTY_RETRIEVE_ERROR });
+            envelope.response_details.status = 502;
+            envelope
+                .response_details
+                .headers
+                .insert("content-type".to_string(), "application/json".to_string());
+            envelope.normalized_data = Some(body.clone());
+            envelope.original_data = body;
+            if let Err(e) = fs::remove_dir(&folder_path) {
+                tracing::warn!(
+                    "Cannot remove empty DIMSE folder {}: {}",
+                    folder_path.display(),
+                    e
+                );
+            }
+            return Ok(envelope);
+        }
+
         // Create JMIX package using jmix-rs builder (manifest.json, metadata.json, files.json)
         let store_root = ensure_store_root().map_err(Error::from)?;
 
@@ -540,6 +568,18 @@ fn resolve_store_root(options: &HashMap<String, Value>) -> PathBuf {
     PathBuf::from("./tmp/jmix-store")
 }
 
+/// The response `error` for a retrieve that reported success but delivered no
+/// files.
+const EMPTY_RETRIEVE_ERROR: &str = "DICOM retrieve delivered no instances";
+
+/// Whether `folder` directly holds at least one file. An unreadable folder
+/// counts as empty, because jmix-rs could not package it either.
+fn folder_has_files(folder: &Path) -> bool {
+    fs::read_dir(folder)
+        .map(|entries| entries.flatten().any(|entry| entry.path().is_file()))
+        .unwrap_or(false)
+}
+
 /// Get the package directory for a given JMIX envelope ID
 fn package_dir_for(store_root: &Path, id: &str) -> PathBuf {
     store_root.join(id)
@@ -699,6 +739,63 @@ mod tests {
 
         assert!(!jmix_id.is_empty(), "jmix_id should not be empty");
         assert!(zip_ready, "zip_ready should be true");
+    }
+
+    #[test]
+    #[serial]
+    fn test_empty_retrieved_folder_is_a_502_not_a_build_error() {
+        crate::globals::reset_storage();
+        let storage = create_test_storage();
+        set_storage(storage.clone());
+
+        let empty_dir = storage
+            .ensure_dir_str("dimse/test_jmix_empty")
+            .expect("ensure");
+
+        let env = ResponseEnvelope {
+            request_details: RequestDetails {
+                method: "GET".into(),
+                uri: "".into(),
+                headers: Default::default(),
+                cookies: Default::default(),
+                query_params: Default::default(),
+                cache_status: None,
+                metadata: Default::default(),
+                content_metadata: None,
+            },
+            response_details: ResponseDetails {
+                status: 200,
+                headers: HashMap::new(),
+                metadata: HashMap::new(),
+            },
+            command: None,
+            original_data: serde_json::json!({}),
+            normalized_data: Some(serde_json::json!({
+                "operation": "move",
+                "success": true,
+                "file_count": 0,
+                "instances": []
+            })),
+            normalized_snapshot: None,
+            in_process: ResponseInProcess {
+                retrieved_folder: Some(RetrievedFolder::new(empty_dir.clone())),
+            },
+        };
+
+        let mw = JmixBuilderMiddleware::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let out = rt.block_on(async move { mw.right(env).await.expect("no build error") });
+
+        assert_eq!(out.response_details.status, 502);
+        assert_eq!(
+            out.normalized_data
+                .as_ref()
+                .and_then(|nd| nd.get("error"))
+                .and_then(|v| v.as_str()),
+            Some(EMPTY_RETRIEVE_ERROR)
+        );
+        assert!(!out.response_details.metadata.contains_key("jmix_id"));
+        assert!(!empty_dir.exists(), "the empty folder should be removed");
     }
 
     #[test]
