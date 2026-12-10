@@ -25,6 +25,36 @@ pub mod update;
 #[derive(Debug, Deserialize)]
 pub struct ManagementEndpoint {}
 
+/// Returns the 403 response for the cloud-only management endpoints
+/// (`/authorize` and `/update`) when Runbeam Cloud integration is off.
+///
+/// Uses `Config::is_cloud_enabled`, the same check startup uses to decide
+/// whether to load a machine token and poll. That accepts both the current
+/// `[provider.<primary_provider>]` form and the deprecated `[runbeam] enabled`
+/// flag, so the endpoints and the poller always agree.
+///
+/// Returns `None` when the endpoint may proceed. A missing global config is
+/// treated as disabled.
+fn cloud_integration_disabled_response(
+    config: Option<&crate::config::config::Config>,
+) -> Option<(Value, u16)> {
+    if config.is_some_and(|cfg| cfg.is_cloud_enabled()) {
+        return None;
+    }
+
+    let primary_provider = config
+        .map(|cfg| cfg.proxy.primary_provider.as_str())
+        .unwrap_or("runbeam");
+    let message = format!(
+        "Runbeam Cloud integration is disabled. Configure [provider.{}] with an api URL and a non-zero poll_interval_secs to use this endpoint.",
+        primary_provider
+    );
+    Some((
+        serde_json::json!({ "error": "Forbidden", "message": message }),
+        403,
+    ))
+}
+
 #[async_trait]
 impl ServiceType for ManagementEndpoint {
     fn validate(&self, options: &HashMap<String, Value>) -> Result<(), ConfigError> {
@@ -181,21 +211,10 @@ impl ServiceHandler<Value> for ManagementEndpoint {
             }
             p if p == "authorize" || p == format!("{}/authorize", base_path) => {
                 // Handle gateway authorization
-                // First check if Runbeam Cloud integration is enabled
                 let config = crate::globals::get_config();
 
-                // Check if runbeam is enabled
-                let runbeam_enabled = config
-                    .as_ref()
-                    .map(|cfg| cfg.runbeam.enabled)
-                    .unwrap_or(false);
-
-                if !runbeam_enabled {
-                    let error_json = serde_json::json!({
-                        "error": "Forbidden",
-                        "message": "Runbeam Cloud integration is disabled. Set runbeam.enabled=true in configuration to use this endpoint."
-                    });
-                    (error_json, 403)
+                if let Some(forbidden) = cloud_integration_disabled_response(config.as_deref()) {
+                    forbidden
                 } else {
                     let auth_header = envelope
                         .request_details
@@ -276,19 +295,10 @@ impl ServiceHandler<Value> for ManagementEndpoint {
             }
             p if p == "update" || p == format!("{}/update", base_path) => {
                 // Handle configuration upload to Runbeam Cloud
-                // Check if Runbeam Cloud integration is enabled
                 let config = crate::globals::get_config();
-                let runbeam_enabled = config
-                    .as_ref()
-                    .map(|cfg| cfg.runbeam.enabled)
-                    .unwrap_or(false);
 
-                if !runbeam_enabled {
-                    let error_json = serde_json::json!({
-                        "error": "Forbidden",
-                        "message": "Runbeam Cloud integration is disabled. Set runbeam.enabled=true in configuration."
-                    });
-                    (error_json, 403)
+                if let Some(forbidden) = cloud_integration_disabled_response(config.as_deref()) {
+                    forbidden
                 } else {
                     match self::update::handle_update().await {
                         Ok((value, status)) => (value, status),
@@ -375,5 +385,86 @@ impl ServiceHandler<Value> for ManagementEndpoint {
         builder
             .body(body)
             .map_err(|_| Error::from("Failed to construct management response"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cloud_integration_disabled_response;
+    use crate::config::config::Config;
+    use crate::config::provider_config::ProviderConfig;
+
+    fn config_with_provider(name: &str, api: Option<&str>, poll_interval_secs: u64) -> Config {
+        let mut config = Config::default();
+        config.provider.insert(
+            name.to_string(),
+            ProviderConfig {
+                api: api.map(str::to_string),
+                poll_interval_secs,
+            },
+        );
+        config
+    }
+
+    fn assert_forbidden(response: Option<(serde_json::Value, u16)>, provider: &str) {
+        let (body, status) = response.expect("expected a 403 response");
+        assert_eq!(status, 403);
+        assert_eq!(body["error"], "Forbidden");
+        let message = body["message"].as_str().expect("message is a string");
+        assert!(message.starts_with("Runbeam Cloud integration is disabled"));
+        assert!(
+            message.contains(&format!("[provider.{}]", provider)),
+            "message should name the primary provider: {}",
+            message
+        );
+    }
+
+    #[test]
+    fn provider_runbeam_without_legacy_flag_is_allowed() {
+        let config = config_with_provider("runbeam", Some("https://api.runbeam.cloud"), 30);
+        assert!(!config.runbeam.enabled);
+
+        assert!(cloud_integration_disabled_response(Some(&config)).is_none());
+    }
+
+    #[test]
+    fn legacy_runbeam_enabled_is_allowed() {
+        let mut config = Config::default();
+        config.runbeam.enabled = true;
+
+        assert!(cloud_integration_disabled_response(Some(&config)).is_none());
+    }
+
+    #[test]
+    fn no_cloud_configuration_is_forbidden() {
+        let config = Config::default();
+
+        assert_forbidden(
+            cloud_integration_disabled_response(Some(&config)),
+            "runbeam",
+        );
+    }
+
+    #[test]
+    fn provider_with_polling_disabled_is_forbidden() {
+        let config = config_with_provider("runbeam", Some("https://api.runbeam.cloud"), 0);
+
+        assert_forbidden(
+            cloud_integration_disabled_response(Some(&config)),
+            "runbeam",
+        );
+    }
+
+    #[test]
+    fn local_primary_provider_is_forbidden() {
+        let mut config = Config::default();
+        config.proxy.primary_provider = "local".to_string();
+
+        assert_forbidden(cloud_integration_disabled_response(Some(&config)), "local");
+    }
+
+    #[test]
+    fn missing_config_is_forbidden() {
+        assert_forbidden(cloud_integration_disabled_response(None), "runbeam");
     }
 }

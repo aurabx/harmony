@@ -2,7 +2,7 @@
 title: Runbeam Cloud Integration
 description: How to connect Harmony to Runbeam Cloud for authorisation and configuration polling.
 status: active
-updated: 2026-11-22
+updated: 2026-12-10
 type: Integration
 related:
   - configuration/configuration-file.md
@@ -39,7 +39,7 @@ poll_interval_secs = 30  # Optional, defaults to 30 (valid range: 5-3600)
 
 - Harmony loads tokens and starts cloud polling when `enabled = true`. It also does so when the primary provider (`proxy.primary_provider`, default `runbeam`) is a `[provider.<name>]` table with an `api` URL and a non-zero `poll_interval_secs`.
 - When neither is true, Harmony loads no token, does not poll, and runs in standalone mode.
-- The `/admin/authorize` endpoint checks only `enabled`. With `enabled = false` it returns 403 Forbidden, even when a provider table turns polling on.
+- The `/admin/authorize` and `/admin/update` endpoints use the same check. They return 403 Forbidden only when neither is true.
 
 ### Cloud Configuration Polling
 
