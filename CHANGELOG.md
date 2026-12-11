@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Security
+- (AURA-2766) Rebuild Debian 13 images from a pinned `debian:trixie-slim` digest and `apt-get upgrade` so OpenSSL 3.5.10, glibc, perl and related security packages land. Bump `zip` to 9.7.1 (GHSA-gfq6-89vx-q4j7, GHSA-cm63-4mhh-887h), `quinn-proto` to 0.11.19, `zerovec` to 0.11.8, `zerovec-derive` to 0.11.5, `serde_json` to 1.0.157, `url` to 2.5.9 and `quinn-udp` to 0.5.16. Pin `actions/download-artifact` to v4.3.0 by SHA. Pin the Helm chart image tag to `0.12.3`. `curve25519-dalek` stays on 4.1.3: 5.1.0 is a major and `ed25519-dalek` 2.2 (via `jmix-rs`) requires `^4`.
 - (AURA-2546) Upgrade `zip` to 9.x and `jmix-rs` to 0.3.3 for GHSA-m665-v7pm-7grj / CVE-2026-115905. Also move `quick-xml` to 0.41, `object_store` to 0.14 and `time` to 0.3.55 to clear their RustSec advisories.
 - (AURA-2546) `POST /api/jmix` now rejects archives with symlinks, duplicate or conflicting names, absolute or drive-style paths, or mismatched local and central headers. Before, it stripped absolute paths and wrote symlink entries as plain files.
 
