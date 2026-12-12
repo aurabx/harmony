@@ -1,3 +1,4 @@
+# About
 
 Repository: harmony-proxy - Rust-based proxy/gateway for data meshes (with first-class healthcare support)
 
@@ -520,3 +521,13 @@ The transform middleware automatically preserves the original `normalized_data` 
 - **wildcards**: Use `*` and `&` for dynamic field matching
 
 See the [Jolt-RS documentation](https://github.com/aurabx/jolt-rs) for complete specification details.
+
+## Working Protocols
+
+- **Operating mode:** Plan and Review
+- **Branches:** feature branches (Claude Code worktrees use their own `claude/` branch names)
+- **Worktrees:** yes
+- **Pull requests:** no
+- **Merge target:** main
+- **Human review:** required before merge
+- **Handoff:** after verification, with the branch and commit
