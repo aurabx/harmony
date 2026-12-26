@@ -3,5 +3,5 @@ name: harmony-proxy
 description: A Helm chart for Harmony Proxy - Rust-based gateway for data meshes
 type: application
 version: 0.2.2
-appVersion: "0.8.0"
+appVersion: "0.12.3"
 icon: https://runbeam.io/favicon.ico
