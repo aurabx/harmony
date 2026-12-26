@@ -568,12 +568,19 @@ async fn dicom_scu_backend_reports_a_store_the_pacs_did_not_take() {
         "a failed store must remove the adapter's copy"
     );
 
-    // The failure must be the connection to the PACS. A body the backend
-    // could not read would also fail the store, for the wrong reason.
+    // The failure must be the C-STORE to the PACS. A body the backend could
+    // not read would also fail the store, for the wrong reason, and would
+    // carry its own reason instead of the fixed C-STORE message. The
+    // connection error itself stays in the server log.
     let message = error.to_string();
     assert!(
-        message.contains("Failed to establish association"),
-        "the store should fail at the PACS connection: {}",
+        message.contains("\"C-STORE failed\""),
+        "the store should fail at the PACS: {}",
+        message
+    );
+    assert!(
+        !message.contains("127.0.0.1"),
+        "the error must not name the PACS: {}",
         message
     );
 }

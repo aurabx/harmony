@@ -1,3 +1,6 @@
+use crate::adapters::http::body_limit::{
+    append_within_limit, check_declared_length, BodyReadError,
+};
 use crate::adapters::http::common::{build_protocol_ctx, get_path_prefix, has_dot_segment};
 use crate::adapters::http::router::map_pipeline_error_to_status;
 use crate::adapters::ProtocolAdapter;
@@ -239,7 +242,41 @@ impl Http3Adapter {
     }
 }
 
+/// Read an HTTP/3 request body from its DATA frames, up to `limit` bytes.
+///
+/// The outer error is a transport failure, which ends the connection as
+/// before. The inner error is an over-limit body, which the caller answers
+/// with 413 on the same stream.
+async fn read_h3_body<S>(
+    stream: &mut server::RequestStream<S, Bytes>,
+    headers: &http::HeaderMap,
+    limit: usize,
+) -> anyhow::Result<Result<Vec<u8>, BodyReadError>>
+where
+    S: h3::quic::BidiStream<Bytes>,
+{
+    if let Err(err) = check_declared_length(headers, limit) {
+        return Ok(Err(err));
+    }
+    let mut body_bytes: Vec<u8> = Vec::new();
+    while let Some(mut data) = stream.recv_data().await? {
+        while data.has_remaining() {
+            let chunk = data.chunk();
+            let len = chunk.len();
+            if let Err(err) = append_within_limit(&mut body_bytes, chunk, limit) {
+                return Ok(Err(err));
+            }
+            data.advance(len);
+        }
+    }
+    Ok(Ok(body_bytes))
+}
+
 /// Handle an incoming QUIC connection and serve HTTP/3 requests.
+///
+/// The body is read only once a request has matched an endpoint. A response
+/// sent before that asks the client to stop sending with `H3_NO_ERROR`, as
+/// RFC 9114 section 4.1 requires for a response to an incomplete request.
 ///
 /// This mirrors the HTTP adapter's behavior by:
 /// - Resolving the pipeline + endpoint based on network, method, and path
@@ -279,13 +316,6 @@ pub async fn handle_connection(
                 };
                 let peer_addr = quic_conn.remote_address();
 
-                // Read request body from DATA frames
-                let mut body_bytes: Vec<u8> = Vec::new();
-                while let Some(mut data) = stream.recv_data().await? {
-                    body_bytes.extend_from_slice(data.chunk());
-                    data.advance(data.remaining());
-                }
-
                 let (parts, _) = req.into_parts();
                 let method = parts.method;
                 let uri = parts.uri;
@@ -296,6 +326,7 @@ pub async fn handle_connection(
                     let resp = HttpResponse::builder()
                         .status(http::StatusCode::BAD_REQUEST)
                         .body(())?;
+                    stream.stop_sending(h3::error::Code::H3_NO_ERROR);
                     stream.send_response(resp).await?;
                     stream.finish().await?;
                     continue;
@@ -310,6 +341,7 @@ pub async fn handle_connection(
                     Ok(config) => config,
                     Err(status) => {
                         let resp = HttpResponse::builder().status(status).body(())?;
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
                         stream.send_response(resp).await?;
                         stream.finish().await?;
                         continue;
@@ -402,6 +434,7 @@ pub async fn handle_connection(
                         let resp = HttpResponse::builder()
                             .status(StatusCode::NOT_FOUND)
                             .body(())?;
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
                         stream.send_response(resp).await?;
                         stream.finish().await?;
                         continue;
@@ -418,6 +451,7 @@ pub async fn handle_connection(
                         let resp = HttpResponse::builder()
                             .status(StatusCode::INTERNAL_SERVER_ERROR)
                             .body(())?;
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
                         stream.send_response(resp).await?;
                         stream.finish().await?;
                         continue;
@@ -434,8 +468,39 @@ pub async fn handle_connection(
                         let resp = HttpResponse::builder()
                             .status(StatusCode::INTERNAL_SERVER_ERROR)
                             .body(())?;
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
                         stream.send_response(resp).await?;
                         stream.finish().await?;
+                        continue;
+                    }
+                };
+
+                // The body is read only now, once the endpoint is known, so
+                // the endpoint's own limit applies.
+                let max_body_size =
+                    endpoint.effective_max_body_size(config.proxy.content_limits.max_body_size);
+                let body_bytes = match read_h3_body(&mut stream, &headers, max_body_size).await? {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        tracing::warn!(
+                            "HTTP/3 request for pipeline '{}' rejected with 413: {}",
+                            pipeline_name,
+                            err
+                        );
+                        // RFC 9114 section 4.1: a server that answers before the
+                        // request is complete asks the client to stop with
+                        // H3_NO_ERROR.
+                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                        let resp = HttpResponse::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .body(())?;
+                        // A client may reset its stream once asked to stop. That
+                        // ends only this request, not the whole connection.
+                        if let Err(e) = stream.send_response(resp).await {
+                            tracing::debug!("HTTP/3 413 response not delivered: {}", e);
+                        } else if let Err(e) = stream.finish().await {
+                            tracing::debug!("HTTP/3 413 response not finished: {}", e);
+                        }
                         continue;
                     }
                 };
@@ -710,6 +775,9 @@ mod shutdown_tests {
             .await
             .expect("adapter task did not finish")
             .unwrap();
+        // A restarting adapter starts its bind retry window about when the
+        // old task ends, so the port deadline starts here too.
+        let port_deadline = tokio::time::Instant::now() + HTTP3_BIND_RETRY_WINDOW;
 
         // quinn's default idle timeout is 30 s, so a close within 3 s means
         // the server closed the connection.
@@ -717,7 +785,29 @@ mod shutdown_tests {
             .await
             .expect("connection still open after adapter shutdown");
 
-        std::net::UdpSocket::bind(bind_addr).expect("UDP port still bound after shutdown");
+        // The task can end before quinn frees the port. Shutdown stops
+        // waiting for closing connections after HTTP3_CLOSE_DRAIN_TIMEOUT,
+        // and each connection keeps the UDP socket open until its closing
+        // period (three probe timeouts) ends. Under load that period can run
+        // past the drain timeout. A restart retries its bind for
+        // HTTP3_BIND_RETRY_WINDOW, so the port must be free within that
+        // window. A leaked Connection handle holds it forever and still fails.
+        loop {
+            match std::net::UdpSocket::bind(bind_addr) {
+                Ok(_) => break,
+                Err(e) if tokio::time::Instant::now() >= port_deadline => {
+                    panic!("UDP port still bound after shutdown: {e}");
+                }
+                Err(e) => {
+                    assert_eq!(
+                        e.kind(),
+                        std::io::ErrorKind::AddrInUse,
+                        "unexpected bind error: {e}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
     }
 
     /// On a restart the previous endpoint may still hold the UDP port while

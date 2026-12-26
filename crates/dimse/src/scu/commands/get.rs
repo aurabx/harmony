@@ -263,7 +263,8 @@ async fn perform_get(
                             stored, rejected
                         );
                         let _ = native_connection::release_association(association).await;
-                        return Ok(());
+                        return completed_get_outcome(response_status, stored, rejected)
+                            .map_err(DimseError::operation_failed);
                     }
                     s if s & 0xF000 == 0xB000 => {
                         warn!(
@@ -273,7 +274,15 @@ async fn perform_get(
                             stored
                         );
                         let _ = native_connection::release_association(association).await;
-                        return Ok(());
+                        return completed_get_outcome(response_status, stored, rejected).map_err(
+                            |reason| {
+                                DimseError::operation_failed(format!(
+                                    "{} ({})",
+                                    reason,
+                                    sub_operation_summary(&command)
+                                ))
+                            },
+                        );
                     }
                     status::CANCEL => {
                         let _ = native_connection::release_association(association).await;
@@ -506,6 +515,38 @@ fn command_uid(command: &InMemDicomObject<StandardDataDictionary>, tag: dicom_co
         .unwrap_or_default()
 }
 
+/// Decide whether a C-GET that ended with Success (0x0000) or Warning (0xBxxx)
+/// delivered a usable result.
+///
+/// `stored` counts instances handed to the stream, `rejected` counts C-STORE
+/// sub-operations this SCU refused. A finished C-GET with no stored instance
+/// means "nothing matched" only when nothing went wrong on the way. When the
+/// SCP reports a warning, or this SCU refused instances, and none arrived,
+/// the retrieve failed. Callers treat an `Ok` with zero instances as "study
+/// not found", so these cases must return `Err`.
+fn completed_get_outcome(
+    final_status: u16,
+    stored: u32,
+    rejected: u32,
+) -> std::result::Result<(), String> {
+    if stored > 0 {
+        return Ok(());
+    }
+    if rejected > 0 {
+        return Err(format!(
+            "C-GET received no instance: all {} offered instances were refused",
+            rejected
+        ));
+    }
+    if final_status != status::SUCCESS {
+        return Err(format!(
+            "C-GET received no instance and ended with warning status 0x{:04X}",
+            final_status
+        ));
+    }
+    Ok(())
+}
+
 /// The sub-operation counts of a C-GET-RSP, for logging.
 fn sub_operation_summary(command: &InMemDicomObject<StandardDataDictionary>) -> String {
     let count = |tag: dicom_core::Tag| {
@@ -538,6 +579,29 @@ mod tests {
         );
         assert_eq!(file_stem_for("../1.2.3", &id), "..1.2.3");
         assert_eq!(file_stem_for("1.2.3\0", &id), "1.2.3");
+    }
+
+    #[test]
+    fn completed_get_with_no_match_is_ok() {
+        assert!(completed_get_outcome(status::SUCCESS, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn completed_get_with_instances_is_ok_even_with_a_warning() {
+        assert!(completed_get_outcome(status::SUCCESS, 3, 1).is_ok());
+        assert!(completed_get_outcome(0xB000, 2, 0).is_ok());
+    }
+
+    #[test]
+    fn completed_get_with_only_refused_instances_fails() {
+        let err = completed_get_outcome(status::SUCCESS, 0, 2).unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+    }
+
+    #[test]
+    fn completed_get_with_a_warning_and_no_instance_fails() {
+        let err = completed_get_outcome(0xB000, 0, 0).unwrap_err();
+        assert!(err.contains("0xB000"), "{err}");
     }
 
     #[test]

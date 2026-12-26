@@ -1,6 +1,6 @@
 use crate::config::config::ConfigError;
 use crate::models::connection::ConnectionConfig;
-use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope};
+use crate::models::envelope::envelope::{RequestEnvelope, ResponseEnvelope, RetrievedFolder};
 use crate::models::services::services::{ServiceHandler, ServiceType};
 use async_trait::async_trait;
 use axum::{body::Body, response::Response};
@@ -14,13 +14,14 @@ use crate::globals::get_storage;
 use crate::models::middleware::types::dicomweb_to_dicom::{
     StowPartResult, STOW_FAILURE_CANNOT_UNDERSTAND, STOW_FAILURE_PROCESSING,
 };
+use crate::models::middleware::AccessDenied;
 use crate::router::route_config::RouteConfig;
 use crate::utils::Error;
 use dicom_json_tool as djt;
 use dimse::types::{DatasetStream, FindQuery, GetQuery, QueryLevel};
 use dimse::{DimseConfig, DimseScu, RemoteNode};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -136,6 +137,8 @@ impl ServiceType for DicomScuBackend {
             }
         }
 
+        parse_allowed_operations(options, "dicom_scu", DICOM_SCU_OPERATIONS)?;
+
         Ok(())
     }
 
@@ -210,10 +213,18 @@ impl ServiceHandler<Value> for DicomScuBackend {
         options: &HashMap<String, Value>,
     ) -> Result<ResponseEnvelope<Vec<u8>>, Error> {
         // Backend usage - perform DIMSE SCU operations
-        envelope = self
+        let outcome = self
             .handle_backend_request(&mut envelope, options)
             .await
-            .map_err(|e| Error::from(format!("dicom_scu backend request failed: {}", e)))?;
+            .map_err(|e| {
+                // A refusal stays typed so the executor can answer 403.
+                if e.downcast_ref::<AccessDenied>().is_some() {
+                    e
+                } else {
+                    Error::from(format!("dicom_scu backend request failed: {}", e))
+                }
+            })?;
+        let envelope = outcome.envelope;
 
         let (status, metadata) = backend_response_status(envelope.normalized_data.as_ref());
 
@@ -236,6 +247,7 @@ impl ServiceHandler<Value> for DicomScuBackend {
         );
 
         response_envelope.normalized_data = envelope.normalized_data;
+        response_envelope.in_process.retrieved_folder = outcome.retrieved_folder;
 
         Ok(response_envelope)
     }
@@ -290,13 +302,33 @@ impl ServiceHandler<Value> for DicomScuBackend {
     }
 }
 
+/// What one DIMSE operation produced.
+#[derive(Debug)]
+struct DimseOutcome {
+    /// The request envelope, with the operation's JSON result in
+    /// `normalized_data`.
+    envelope: RequestEnvelope<Vec<u8>>,
+    /// The local folder a C-GET or C-MOVE wrote its instances to. It is kept
+    /// out of the JSON so a response body can never name a local folder.
+    retrieved_folder: Option<RetrievedFolder>,
+}
+
+impl DimseOutcome {
+    fn without_folder(envelope: RequestEnvelope<Vec<u8>>) -> Self {
+        Self {
+            envelope,
+            retrieved_folder: None,
+        }
+    }
+}
+
 impl DicomScuBackend {
     /// Handle backend (SCU) request processing
     async fn handle_backend_request(
         &self,
         envelope: &mut RequestEnvelope<Vec<u8>>,
         options: &HashMap<String, Value>,
-    ) -> Result<RequestEnvelope<Vec<u8>>, Error> {
+    ) -> Result<DimseOutcome, Error> {
         // Create remote node configuration
         let remote_node = self
             .create_remote_node(options)
@@ -344,31 +376,40 @@ impl DicomScuBackend {
         let normalized_op = resolve_dimse_op(&envelope, options);
 
         // Validate the resolved operation
-        let valid_ops = ["echo", "find", "get", "move", "store"];
-        if !valid_ops.contains(&normalized_op.as_str()) {
+        if !DICOM_SCU_OPERATIONS.contains(&normalized_op.as_str()) {
             return Err(Error::from(format!(
                 "Invalid DIMSE operation: '{}'. Valid operations are: {}",
                 normalized_op,
-                valid_ops.join(", ")
+                DICOM_SCU_OPERATIONS.join(", ")
             )));
         }
+        check_operation_allowed(&normalized_op, options, "dicom_scu", DICOM_SCU_OPERATIONS)?;
 
+        let mut retrieved_folder: Option<PathBuf> = None;
         let result = match normalized_op.as_str() {
             "echo" => {
-                // Perform C-ECHO
+                // The remote node is left out of the body. Any endpoint may
+                // send it to the client. See `dimse_failure_response`.
                 match scu.echo(&remote_node).await {
-                    Ok(success) => serde_json::json!({
+                    Ok(true) => serde_json::json!({
                         "operation": "echo",
-                        "success": success,
-                        "remote_aet": remote_node.ae_title,
-                        "host": remote_node.host,
-                        "port": remote_node.port
+                        "success": true
                     }),
-                    Err(e) => serde_json::json!({
-                        "operation": "echo",
-                        "success": false,
-                        "error": e.to_string()
-                    }),
+                    Ok(false) => dimse_failure_response(
+                        "echo",
+                        &format_args!(
+                            "C-ECHO to {} returned a status other than Success",
+                            remote_node_label(&remote_node)
+                        ),
+                    ),
+                    Err(e) => dimse_failure_response(
+                        "echo",
+                        &format_args!(
+                            "C-ECHO to {} failed: {}",
+                            remote_node_label(&remote_node),
+                            e
+                        ),
+                    ),
                 }
             }
             "find" => {
@@ -534,19 +575,17 @@ impl DicomScuBackend {
                                 MovePreflight::Unreachable(e) => {
                                     envelope.normalized_data =
                                         Some(dimse_failure_response("move", &e));
-                                    return Ok(envelope.clone());
+                                    return Ok(DimseOutcome::without_folder(envelope.clone()));
                                 }
                             };
                             if !any {
-                                // Study not found - set error in normalized_data
-                                envelope.normalized_data =
-                                    Some(serde_json::json!({"error": "Study not found"}));
+                                envelope.normalized_data = Some(study_not_found_response());
                                 // Mark to skip further backend processing
                                 envelope
                                     .request_details
                                     .metadata
                                     .insert("skip_backends".into(), "true".into());
-                                return Ok(envelope.clone());
+                                return Ok(DimseOutcome::without_folder(envelope.clone()));
                             }
                         }
                     }
@@ -609,11 +648,11 @@ impl DicomScuBackend {
                                 Err(e) => {
                                     envelope.normalized_data =
                                         Some(dimse_failure_response("move", &e));
-                                    return Ok(envelope.clone());
+                                    return Ok(DimseOutcome::without_folder(envelope.clone()));
                                 }
                             };
                             if let dimse::types::DatasetStream::File { ref path, .. } = item {
-                                // For filesystem backend, files are already in folder_path.
+                                // For filesystem backend, files are already in the retrieve folder.
                                 // For non-filesystem, stream and persist via storage backend.
                                 if !is_fs_backend {
                                     if let Some(storage) = get_storage() {
@@ -670,7 +709,7 @@ impl DicomScuBackend {
                             }
                         }
 
-                        // Build response and attach folder_path/file_count
+                        // Build the response. The folder goes on the envelope, not in this JSON.
                         let mut response = serde_json::json!({
                             "operation": "move",
                             "success": true,
@@ -753,12 +792,10 @@ impl DicomScuBackend {
                                     }
                                 }
                             }
-                            response["folder_path"] =
-                                serde_json::json!(per_move_dir.to_string_lossy());
+                            retrieved_folder = Some(per_move_dir.clone());
                             response["file_count"] = serde_json::json!(moved_count);
                         } else if is_fs_backend {
-                            response["folder_path"] =
-                                serde_json::json!(folder_path.to_string_lossy());
+                            retrieved_folder = Some(folder_path.clone());
                         } else {
                             // Transient mode: if no files were produced, attempt a fallback C-GET into per-move folder
                             if file_count == 0 {
@@ -790,12 +827,13 @@ impl DicomScuBackend {
                                                 Err(e) => {
                                                     envelope.normalized_data =
                                                         Some(dimse_failure_response("move", &e));
-                                                    return Ok(envelope.clone());
+                                                    return Ok(DimseOutcome::without_folder(
+                                                        envelope.clone(),
+                                                    ));
                                                 }
                                             }
                                         }
-                                        response["folder_path"] =
-                                            serde_json::json!(folder_path.to_string_lossy());
+                                        retrieved_folder = Some(folder_path.clone());
                                         response["file_count"] = serde_json::json!(produced);
                                     }
                                 }
@@ -974,9 +1012,26 @@ impl DicomScuBackend {
                                     // incomplete and the retrieve has failed.
                                     envelope.normalized_data =
                                         Some(dimse_failure_response("get", &e));
-                                    return Ok(envelope.clone());
+                                    return Ok(DimseOutcome::without_folder(envelope.clone()));
                                 }
                             }
+                        }
+
+                        if file_count == 0 {
+                            // The SCU returns an error for a C-GET that failed or
+                            // refused every instance, so an empty success means no
+                            // instance matched the query.
+                            if is_fs_backend {
+                                if let Err(e) = fs::remove_dir(&folder_path) {
+                                    tracing::warn!(
+                                        "Cannot remove empty C-GET folder {}: {}",
+                                        folder_path.display(),
+                                        e
+                                    );
+                                }
+                            }
+                            envelope.normalized_data = Some(study_not_found_response());
+                            return Ok(DimseOutcome::without_folder(envelope.clone()));
                         }
 
                         if is_fs_backend {
@@ -999,7 +1054,7 @@ impl DicomScuBackend {
                             }
                         }
 
-                        let mut resp = serde_json::json!({
+                        let resp = serde_json::json!({
                             "operation": "get",
                             "success": true,
                             "instances": instances,
@@ -1007,7 +1062,7 @@ impl DicomScuBackend {
                             "file_count": file_count
                         });
                         if is_fs_backend {
-                            resp["folder_path"] = serde_json::json!(folder_path.to_string_lossy());
+                            retrieved_folder = Some(folder_path.clone());
                         }
                         resp
                     }
@@ -1050,7 +1105,10 @@ impl DicomScuBackend {
         };
 
         envelope.normalized_data = Some(result);
-        Ok(envelope.clone())
+        Ok(DimseOutcome {
+            envelope: envelope.clone(),
+            retrieved_folder: retrieved_folder.map(RetrievedFolder::new),
+        })
     }
 
     /// Send each STOW-RS part to `remote_node`, one C-STORE per part.
@@ -1092,9 +1150,6 @@ impl DicomScuBackend {
             "total_parts": parts.len(),
             "succeeded": succeeded,
             "failed": failed,
-            "remote_aet": remote_node.ae_title,
-            "host": remote_node.host,
-            "port": remote_node.port,
         });
         if !instance_uids.is_empty() {
             response["sop_instance_uids"] = serde_json::json!(instance_uids);
@@ -1130,8 +1185,11 @@ impl DicomScuBackend {
         };
         let failure = match scu.store(remote_node, instance.dataset).await {
             Ok(true) => None,
-            Ok(false) => Some("C-STORE returned false".to_string()),
-            Err(e) => Some(e.to_string()),
+            Ok(false) => Some(store_failure_message(
+                remote_node,
+                &"the SCU reported the store as not done",
+            )),
+            Err(e) => Some(store_failure_message(remote_node, &e)),
         };
         stow_part_result(
             index,
@@ -1174,8 +1232,11 @@ impl DicomScuBackend {
         let outcome = scu.store(remote_node, dataset).await;
         let failure = match &outcome {
             Ok(true) => None,
-            Ok(false) => Some("C-STORE returned false".to_string()),
-            Err(e) => Some(e.to_string()),
+            Ok(false) => Some(store_failure_message(
+                remote_node,
+                &"the SCU reported the store as not done",
+            )),
+            Err(e) => Some(store_failure_message(remote_node, e)),
         };
         let result = stow_part_result(
             0,
@@ -1189,9 +1250,6 @@ impl DicomScuBackend {
                 let mut response = serde_json::json!({
                     "operation": "store",
                     "success": success,
-                    "remote_aet": remote_node.ae_title,
-                    "host": remote_node.host,
-                    "port": remote_node.port,
                     "results": [result.to_json()]
                 });
                 if let Some(uid) = sop_class_uid {
@@ -1202,10 +1260,10 @@ impl DicomScuBackend {
                 }
                 response
             }
-            Err(e) => serde_json::json!({
+            Err(_) => serde_json::json!({
                 "operation": "store",
                 "success": false,
-                "error": e.to_string(),
+                "error": STORE_FAILED_MESSAGE,
                 "results": [result.to_json()]
             }),
         }
@@ -1494,11 +1552,136 @@ pub(crate) fn resolve_dimse_op(
         .unwrap_or_else(|| "get".to_string())
 }
 
+/// Backend option that limits which DIMSE operations a DICOM backend runs.
+///
+/// The client can name the operation with the `x-dimse-op` header, and
+/// `dicom_scu` also reads it from the request path. Without this option a
+/// route meant for C-STORE would also run C-FIND or C-GET (AURA-2757).
+pub(crate) const ALLOWED_OPERATIONS_OPTION: &str = "allowed_operations";
+
+/// Operations the `dicom_scu` backend can run.
+pub(crate) const DICOM_SCU_OPERATIONS: &[&str] = &["echo", "find", "get", "move", "store"];
+
+/// Reads the `allowed_operations` backend option.
+///
+/// Returns `None` when the option is absent, which allows every operation in
+/// `supported`. Otherwise returns the lower-cased names. Errors when the value
+/// is not an array of strings, is empty, or names an operation outside
+/// `supported`. `service` names the backend in the error.
+pub(crate) fn parse_allowed_operations(
+    options: &HashMap<String, Value>,
+    service: &str,
+    supported: &[&str],
+) -> Result<Option<Vec<String>>, ConfigError> {
+    let Some(value) = options.get(ALLOWED_OPERATIONS_OPTION) else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| ConfigError::InvalidEndpoint {
+        name: service.to_string(),
+        reason,
+    };
+
+    let items = value.as_array().ok_or_else(|| {
+        invalid(format!(
+            "{} must be an array of operation names",
+            ALLOWED_OPERATIONS_OPTION
+        ))
+    })?;
+    if items.is_empty() {
+        return Err(invalid(format!(
+            "{} must name at least one operation. Supported: {}",
+            ALLOWED_OPERATIONS_OPTION,
+            supported.join(", ")
+        )));
+    }
+
+    items
+        .iter()
+        .map(|item| {
+            let name = item.as_str().ok_or_else(|| {
+                invalid(format!(
+                    "{} entries must be strings",
+                    ALLOWED_OPERATIONS_OPTION
+                ))
+            })?;
+            let op = name.trim().to_lowercase();
+            if supported.contains(&op.as_str()) {
+                Ok(op)
+            } else {
+                Err(invalid(format!(
+                    "{} names an unsupported operation '{}'. Supported: {}",
+                    ALLOWED_OPERATIONS_OPTION,
+                    name,
+                    supported.join(", ")
+                )))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// The operations a DICOM backend service can run, or `None` for a service
+/// that does not read `allowed_operations`.
+///
+/// `service` is the backend's `service` value. `dicom` is the legacy name of
+/// `dicom_scu`.
+pub(crate) fn supported_operations(service: &str) -> Option<&'static [&'static str]> {
+    match service.to_lowercase().as_str() {
+        "dicom_scu" | "dicom" => Some(DICOM_SCU_OPERATIONS),
+        "dicom_scu_streaming" => Some(super::dicom_scu_streaming::STREAMING_OPERATIONS),
+        _ => None,
+    }
+}
+
+/// Refuses an operation that the backend's `allowed_operations` does not list.
+///
+/// `op` is the resolved, lower-cased operation. The check runs whatever chose
+/// the operation: the `Command`, the `x-dimse-op` header, the path or a
+/// default. A refusal is `AccessDenied`, which the HTTP adapter answers with
+/// 403 and a DIMSE study run does not retry. An invalid option refuses every
+/// request, so a config that bypassed validation cannot widen access.
+pub(crate) fn check_operation_allowed(
+    op: &str,
+    options: &HashMap<String, Value>,
+    service: &str,
+    supported: &[&str],
+) -> Result<(), Error> {
+    let allowed = parse_allowed_operations(options, service, supported)
+        .map_err(|e| Error::from(format!("{}: invalid backend options: {:?}", service, e)))?;
+    match allowed {
+        Some(list) if !list.iter().any(|allowed_op| allowed_op == op) => {
+            warn!(
+                "{}: refused DIMSE operation '{}'; {} allows: {}",
+                service,
+                op,
+                ALLOWED_OPERATIONS_OPTION,
+                list.join(", ")
+            );
+            Err(Box::new(AccessDenied(format!(
+                "{}: operation '{}' is not allowed by this backend",
+                service, op
+            ))))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Response metadata key the `dicom_scu` backend sets to `"true"` when a
 /// C-MOVE found no study to move. Its HTTP status is then 404. The DIMSE
 /// adapter answers this with Success and zero sub-operations, as PS3.4 does
 /// for a retrieve that matches nothing.
 pub const STUDY_NOT_FOUND_METADATA_KEY: &str = "dicom_study_not_found";
+
+/// The `error` value that marks a retrieve which matched no study.
+const STUDY_NOT_FOUND_ERROR: &str = "Study not found";
+
+/// The backend response for a C-GET or C-MOVE that matched no study.
+///
+/// `backend_response_status` maps it to 404 with the
+/// `STUDY_NOT_FOUND_METADATA_KEY` mark.
+fn study_not_found_response() -> Value {
+    serde_json::json!({ "error": STUDY_NOT_FOUND_ERROR })
+}
 
 /// The HTTP status and response metadata for a `dicom_scu` result body.
 ///
@@ -1511,7 +1694,7 @@ fn backend_response_status(normalized: Option<&Value>) -> (u16, Option<HashMap<S
         return (200, None);
     };
     if let Some(error) = normalized.get("error") {
-        if error.as_str() == Some("Study not found") {
+        if error.as_str() == Some(STUDY_NOT_FOUND_ERROR) {
             let metadata =
                 HashMap::from([(STUDY_NOT_FOUND_METADATA_KEY.to_string(), "true".to_string())]);
             return (404, Some(metadata));
@@ -1524,7 +1707,41 @@ fn backend_response_status(normalized: Option<&Value>) -> (u16, Option<HashMap<S
     (200, None)
 }
 
-/// The backend response for a failed C-FIND, C-GET or C-MOVE.
+/// The fixed message a response carries for a failed C-STORE.
+///
+/// The SCU error names hosts, ports and AE titles, so it stays in the server
+/// log. See `store_failure_message`.
+pub(crate) const STORE_FAILED_MESSAGE: &str = "C-STORE failed";
+
+/// The remote node as `AE@host:port`, for server logs only.
+///
+/// Never put this into a response body.
+pub(crate) fn remote_node_label(remote_node: &RemoteNode) -> String {
+    format!(
+        "{}@{}:{}",
+        remote_node.ae_title, remote_node.host, remote_node.port
+    )
+}
+
+/// Log a failed C-STORE and return the message for the response.
+///
+/// `error` is the SCU error, or why the SCU reported the store as not done.
+/// It is logged with the remote node, and the response gets
+/// `STORE_FAILED_MESSAGE`, because any endpoint may send the response to its
+/// client.
+fn store_failure_message(remote_node: &RemoteNode, error: &dyn std::fmt::Display) -> String {
+    // `{:?}` escapes newlines. The error text can come from the remote PACS,
+    // and must not be able to forge a log line.
+    warn!(
+        operation = "store",
+        "C-STORE to {} failed: {:?}",
+        remote_node_label(remote_node),
+        error.to_string()
+    );
+    STORE_FAILED_MESSAGE.to_string()
+}
+
+/// The backend response for a failed C-ECHO, C-FIND, C-GET or C-MOVE.
 ///
 /// Any endpoint may send this JSON to its client, so `error` holds a fixed
 /// message. The raw error names hosts, ports and AE titles. It is logged here
@@ -1532,14 +1749,19 @@ fn backend_response_status(normalized: Option<&Value>) -> (u16, Option<HashMap<S
 /// such as `dicomweb_bridge` can detect the failure.
 fn dimse_failure_response(operation: &str, error: &dyn std::fmt::Display) -> Value {
     let message = match operation {
+        "echo" => "C-ECHO failed",
         "find" => "C-FIND failed",
         "get" => "C-GET failed",
         "move" => "C-MOVE failed",
         _ => "DIMSE operation failed",
     };
+    // `{:?}` escapes newlines. The error text can come from the remote PACS,
+    // and must not be able to forge a log line.
     warn!(
         operation = operation,
-        "DIMSE {} failed: {}", operation, error
+        "DIMSE {} failed: {:?}",
+        operation,
+        error.to_string()
     );
     serde_json::json!({
         "operation": operation,
@@ -1825,6 +2047,82 @@ mod tests {
         );
     }
 
+    /// A backend whose remote node is a local port with nothing listening on
+    /// it. The port is bound and then released, so a connect is refused at
+    /// once instead of waiting for an association timeout.
+    fn unreachable_scu_backend() -> DicomScuBackend {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let port = listener.local_addr().expect("local address").port();
+        drop(listener);
+        DicomScuBackend {
+            local_aet: None,
+            aet: Some("REMOTE".to_string()),
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            use_tls: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backend_outgoing_request_returns_error_for_invalid_dimse_operation() {
+        // AURA-2577: an invalid DIMSE operation must come back as an Err, not
+        // a panic. Only backend config can select one (see the next test), so
+        // the bad value goes in dimse_retrieve_mode.
+        let env = make_envelope("/studies");
+        let mut options = opts();
+        options.insert(
+            "dimse_retrieve_mode".to_string(),
+            Value::String("bogus".to_string()),
+        );
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &options)
+            .await
+            .expect_err("an invalid DIMSE operation must be returned as an error");
+
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("dicom_scu backend request failed: "),
+            "{}",
+            msg
+        );
+        assert!(msg.contains("Invalid DIMSE operation: 'bogus'"), "{}", msg);
+    }
+
+    #[tokio::test]
+    async fn test_client_supplied_invalid_dimse_operation_is_ignored() {
+        // AURA-2577: a client cannot reach the invalid-operation error. An
+        // unknown operation in the x-dimse-op header or the path falls back to
+        // "get". The C-GET then fails at the unreachable remote node, which
+        // the backend reports as an HTTP 500 response with a generic message.
+        // The C-GET arm creates an empty ./tmp/dimse/<uuid> folder (gitignored).
+        let mut env = make_envelope("/bogus");
+        with_header(&mut env, "x-dimse-op", "bogus");
+        with_meta(&mut env, "path", "bogus");
+        assert_eq!(resolve_dimse_op(&env, &opts()), "get");
+
+        let backend = unreachable_scu_backend();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            backend.backend_outgoing_request(env, &opts()),
+        )
+        .await
+        .expect("a refused connection must fail fast, not wait for a timeout")
+        .expect("a failed C-GET must be reported as a response, not an Err");
+
+        assert_eq!(response.response_details.status, 500);
+        let normalized = response
+            .normalized_data
+            .expect("the failure response must carry a JSON body");
+        assert_eq!(normalized["operation"], "get", "{}", normalized);
+        assert_eq!(normalized["success"], false, "{}", normalized);
+        assert_eq!(normalized["error"], "C-GET failed", "{}", normalized);
+        let body = normalized.to_string();
+        assert!(!body.contains("Invalid DIMSE operation"), "{}", body);
+        assert!(!body.contains("127.0.0.1"), "{}", body);
+        assert!(!body.contains("REMOTE"), "{}", body);
+    }
+
     // ── 3. Path-based (the bug scenario) ──────────────────────────────────────
 
     #[test]
@@ -1884,6 +2182,137 @@ mod tests {
             Value::String("move".to_string()),
         );
         assert_eq!(resolve_dimse_op(&env, &options), "move");
+    }
+
+    // ── allowed_operations (AURA-2757) ────────────────────────────────────────
+
+    fn allowed(ops: &[&str]) -> HashMap<String, Value> {
+        let mut options = opts();
+        options.insert(
+            ALLOWED_OPERATIONS_OPTION.to_string(),
+            serde_json::json!(ops),
+        );
+        options
+    }
+
+    fn validation_reason(options: &HashMap<String, Value>) -> String {
+        match parse_allowed_operations(options, "dicom_scu", DICOM_SCU_OPERATIONS) {
+            Err(ConfigError::InvalidEndpoint { reason, .. }) => reason,
+            other => panic!("expected InvalidEndpoint, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn allowed_operations_absent_allows_every_operation() {
+        assert_eq!(
+            parse_allowed_operations(&opts(), "dicom_scu", DICOM_SCU_OPERATIONS).unwrap(),
+            None
+        );
+        for op in DICOM_SCU_OPERATIONS {
+            check_operation_allowed(op, &opts(), "dicom_scu", DICOM_SCU_OPERATIONS)
+                .unwrap_or_else(|e| panic!("{} refused without the option: {}", op, e));
+        }
+    }
+
+    #[test]
+    fn allowed_operations_are_lower_cased() {
+        assert_eq!(
+            parse_allowed_operations(
+                &allowed(&["Store", " FIND "]),
+                "dicom_scu",
+                DICOM_SCU_OPERATIONS
+            )
+            .unwrap(),
+            Some(vec!["store".to_string(), "find".to_string()])
+        );
+    }
+
+    #[test]
+    fn allowed_operations_rejects_bad_values() {
+        let mut not_array = opts();
+        not_array.insert(
+            ALLOWED_OPERATIONS_OPTION.to_string(),
+            Value::String("store".to_string()),
+        );
+        assert!(validation_reason(&not_array).contains("must be an array"));
+
+        assert!(validation_reason(&allowed(&[])).contains("at least one operation"));
+
+        let mut not_string = opts();
+        not_string.insert(
+            ALLOWED_OPERATIONS_OPTION.to_string(),
+            serde_json::json!([1]),
+        );
+        assert!(validation_reason(&not_string).contains("must be strings"));
+
+        assert!(validation_reason(&allowed(&["store", "delete"]))
+            .contains("unsupported operation 'delete'"));
+    }
+
+    #[test]
+    fn validate_rejects_invalid_allowed_operations() {
+        let err = unreachable_scu_backend()
+            .validate(&allowed(&["scan"]))
+            .expect_err("an unknown operation must fail validation");
+        assert!(format!("{:?}", err).contains("unsupported operation 'scan'"));
+    }
+
+    #[test]
+    fn operation_outside_the_list_is_access_denied() {
+        let err = check_operation_allowed(
+            "get",
+            &allowed(&["store"]),
+            "dicom_scu",
+            DICOM_SCU_OPERATIONS,
+        )
+        .expect_err("get must be refused on a store-only backend");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
+        check_operation_allowed(
+            "store",
+            &allowed(&["store"]),
+            "dicom_scu",
+            DICOM_SCU_OPERATIONS,
+        )
+        .expect("store is allowed");
+    }
+
+    #[tokio::test]
+    async fn header_cannot_run_an_operation_the_backend_does_not_allow() {
+        // POST /store with `x-dimse-op: get` on a store-only backend. The
+        // backend refuses before it opens an association: the port is
+        // unreachable, so any connection attempt would fail differently.
+        let mut env = make_envelope("/store");
+        with_header(&mut env, "x-dimse-op", "get");
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &allowed(&["store"]))
+            .await
+            .expect_err("a header-chosen C-GET must be refused");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn path_cannot_run_an_operation_the_backend_does_not_allow() {
+        let mut env = make_envelope("/find");
+        with_meta(&mut env, "path", "find");
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &allowed(&["store", "echo"]))
+            .await
+            .expect_err("a path-chosen C-FIND must be refused");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn command_cannot_run_an_operation_the_backend_does_not_allow() {
+        let mut env = make_envelope("/store");
+        env.command = Some(Command::new(Operation::Retrieve));
+
+        let err = unreachable_scu_backend()
+            .backend_outgoing_request(env, &allowed(&["store"]))
+            .await
+            .expect_err("a Command-chosen C-GET must be refused");
+        assert!(err.downcast_ref::<AccessDenied>().is_some(), "{}", err);
     }
 
     // ── C-STORE request bodies ───────────────────────────────────────────────
@@ -2127,7 +2556,7 @@ mod tests {
             .await
             .expect("the backend answers a store");
 
-        let result = response.normalized_data.expect("store result");
+        let result = response.envelope.normalized_data.expect("store result");
         assert_eq!(result["success"], true, "store result: {}", result);
         // The DICOMweb bridge builds the PS3.18 response from these entries.
         assert_eq!(
@@ -2184,7 +2613,7 @@ mod tests {
             .await
             .expect("the backend answers a store");
 
-        let result = response.normalized_data.expect("store result");
+        let result = response.envelope.normalized_data.expect("store result");
         assert_eq!(result["success"], false, "store result: {}", result);
         let entry = &result["results"][0];
         assert_eq!(entry["success"], false, "entry: {}", entry);
@@ -2222,7 +2651,7 @@ mod tests {
             .await
             .expect("the backend answers a store");
 
-        let result = response.normalized_data.expect("store result");
+        let result = response.envelope.normalized_data.expect("store result");
         let entry = &result["results"][0];
         assert_eq!(entry["success"], false, "entry: {}", entry);
         assert_eq!(entry["failure_reason"], 272, "entry: {}", entry);
@@ -2233,7 +2662,132 @@ mod tests {
             entry
         );
         assert!(entry["sop_class_uid"].is_string(), "entry: {}", entry);
-        assert!(entry["error"].is_string(), "entry: {}", entry);
+        assert_eq!(entry["error"], STORE_FAILED_MESSAGE, "entry: {}", entry);
+        assert_eq!(
+            result["errors"][0]["error"], STORE_FAILED_MESSAGE,
+            "{}",
+            result
+        );
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
+    }
+
+    /// A port nothing listens on, so a DIMSE association cannot connect.
+    fn unused_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind a free port")
+            .local_addr()
+            .expect("local address")
+            .port()
+    }
+
+    fn leak_test_backend(aet: &str, port: u16) -> DicomScuBackend {
+        DicomScuBackend {
+            local_aet: Some("LEAK_SCU".to_string()),
+            aet: Some(aet.to_string()),
+            host: Some("127.0.0.1".to_string()),
+            port: Some(port),
+            use_tls: None,
+        }
+    }
+
+    /// Any endpoint may send a backend response to its client, so the response
+    /// must not name the remote node or carry the SCU error text.
+    fn assert_names_no_remote_node(body: &Value, aet: &str, port: u16) {
+        for key in ["remote_aet", "host", "port"] {
+            assert!(body.get(key).is_none(), "body has {:?}: {}", key, body);
+        }
+        let text = body.to_string();
+        for leaked in [
+            aet.to_string(),
+            "127.0.0.1".to_string(),
+            format!(":{}", port),
+            "connect".to_string(),
+        ] {
+            assert!(!text.contains(&leaked), "body leaks {:?}: {}", leaked, text);
+        }
+    }
+
+    async fn run_backend(backend: &DicomScuBackend, mut env: RequestEnvelope<Vec<u8>>) -> Value {
+        backend
+            .handle_backend_request(&mut env, &opts())
+            .await
+            .expect("the backend answers")
+            .envelope
+            .normalized_data
+            .expect("a JSON response")
+    }
+
+    #[tokio::test]
+    async fn test_echo_success_body_names_no_remote_node() {
+        let (port, _received, _storage_dir) = start_recording_pacs().await;
+        let backend = leak_test_backend("STOW_PACS", port);
+
+        let result = run_backend(&backend, make_envelope("/echo")).await;
+
+        assert_eq!(result["operation"], "echo", "{}", result);
+        assert_eq!(result["success"], true, "{}", result);
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_echo_failure_body_names_no_remote_node() {
+        let port = unused_port();
+        let backend = leak_test_backend("LEAK_PACS", port);
+
+        let result = run_backend(&backend, make_envelope("/echo")).await;
+
+        assert_eq!(result["operation"], "echo", "{}", result);
+        assert_eq!(result["success"], false, "{}", result);
+        assert_eq!(result["error"], "C-ECHO failed", "{}", result);
+        assert_names_no_remote_node(&result, "LEAK_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_single_body_store_success_names_no_remote_node() {
+        let (port, received, _storage_dir) = start_recording_pacs().await;
+        let backend = leak_test_backend("STOW_PACS", port);
+        let mut env = make_envelope("/store");
+        env.original_data = sample_part10();
+
+        let result = run_backend(&backend, env).await;
+
+        assert_eq!(result["success"], true, "{}", result);
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_single_body_store_failure_names_no_remote_node() {
+        let port = unused_port();
+        let backend = leak_test_backend("LEAK_PACS", port);
+        let mut env = make_envelope("/store");
+        env.original_data = sample_part10();
+
+        let result = run_backend(&backend, env).await;
+
+        assert_eq!(result["success"], false, "{}", result);
+        assert_eq!(result["error"], STORE_FAILED_MESSAGE, "{}", result);
+        let entry = &result["results"][0];
+        assert_eq!(entry["error"], STORE_FAILED_MESSAGE, "entry: {}", entry);
+        // The STOW-RS response still gets its Failure Reason and UIDs.
+        assert_eq!(entry["failure_reason"], 272, "entry: {}", entry);
+        assert_eq!(entry["sop_instance_uid"], sample_sop_instance_uid());
+        assert_names_no_remote_node(&result, "LEAK_PACS", port);
+    }
+
+    #[tokio::test]
+    async fn test_stow_parts_success_body_names_no_remote_node() {
+        let (port, _received, _storage_dir) = start_recording_pacs().await;
+        let backend = leak_test_backend("STOW_PACS", port);
+        let mut env = make_envelope("/store");
+        env.normalized_data = Some(serde_json::json!({
+            "dicom_store_parts": [b64(&sample_part10())]
+        }));
+
+        let result = run_backend(&backend, env).await;
+
+        assert_eq!(result["success"], true, "{}", result);
+        assert_names_no_remote_node(&result, "STOW_PACS", port);
     }
 
     /// One Implicit VR Little Endian element.
@@ -2454,6 +3008,7 @@ mod tests {
     fn test_dimse_failure_response_hides_the_raw_error() {
         let raw = "association to PACS_AET at 10.1.2.3:104 refused";
         for (op, message) in [
+            ("echo", "C-ECHO failed"),
             ("find", "C-FIND failed"),
             ("get", "C-GET failed"),
             ("move", "C-MOVE failed"),

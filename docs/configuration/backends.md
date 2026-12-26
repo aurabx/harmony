@@ -2,7 +2,7 @@
 title: Backends
 description: Backend types, connection settings, upstream headers, and target selection.
 status: active
-updated: 2026-10-31
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -115,11 +115,13 @@ If a backend has `bearer` or `basic` authentication and middleware also sets `Au
 
 ## Request Paths and Redirects
 
-A request path with a `.` or `..` segment gets 400 and never reaches middleware or a backend. This includes percent-encoded forms such as `%2e%2e`. It applies to HTTP and HTTP/3, on every endpoint and mesh ingress.
+A request path with a `.` or `..` segment gets 400 and never reaches middleware or a backend. This includes percent-encoded forms such as `%2e%2e`. It also includes forms that some upstreams resolve, such as `..%2f`, `..%5c`, `..;/`, double-encoded `%252e%252e` and `..%00`. Harmony fully decodes the path to check it. It also rejects a path that takes more than three levels of decoding, holds a `%u` escape, or decodes to invalid UTF-8. A path in a legacy encoding such as Latin-1 (`%e9`) is therefore rejected. It sends the path unchanged when it passes. A run of three or more dots, such as `...`, is allowed. It applies to HTTP and HTTP/3, on every endpoint and mesh ingress.
 
 The `http`, `http3`, `fhir`, `jmix_backend` and `http_streaming_backend` backends apply the same check to the path they send, because middleware can change that path after the first check. On `http`, `http3`, `fhir` and `jmix_backend`, a `transform` that writes such a value to `target_details.uri` fails the request before anything reaches the upstream. `http_streaming_backend` does not read `target_details`, so its check covers the `path` metadata key. See [Transform Middleware](middleware-transforms.md#transform-jolt).
 
-A backend with `authentication` follows a redirect only to the same origin (scheme, host and port), for up to 10 redirects. A redirect to another origin is not followed, so the credential stays with the configured upstream. The `http`, `fhir` and `jmix_backend` backends return the 3xx response to the client, and `http_streaming_backend` fails the request. A backend with no `authentication` follows redirects to any origin. No backend follows a redirect from https to http when the request started on https. The `webhook` middleware uses the same rules. The `dimse_to_jmix` upload follows only a 307 or 308 to the same origin, with or without `authentication`, because its body is a study ZIP. Any other redirect fails the upload. A 301, 302 or 303 would drop the body.
+A backend with `authentication` follows a redirect only to the same origin (scheme, host and port), for up to 10 redirects. A redirect to another origin is not followed, so the credential stays with the configured upstream. The `http`, `fhir` and `jmix_backend` backends return the 3xx response to the client, and `http_streaming_backend` fails the request. A backend with no `authentication` follows redirects to any origin. No backend follows a redirect from https to http when the request started on https. The `webhook` middleware uses the same rules. A `jmix_backend` POST, such as the study ZIP that `dimse_to_jmix` builds, follows only a 307 or 308 to the same origin, with or without `authentication`. Any other redirect comes back unfollowed, and the store fails on its 3xx status. A 301, 302 or 303 would drop the body. A study ZIP streams from disk and cannot be sent twice, so `jmix_backend` follows no redirect for it. The study run fails on the 3xx status and is retried.
+
+`jmix_backend` honours the backend's `timeout_secs`. Without it, a POST times out after 300 seconds and any other request after 30 seconds. A study upload that times out is retried, and the upstream may then receive the study twice. A `timeout_secs` that is not a whole number above 0 fails the request.
 
 ## Backend Types
 

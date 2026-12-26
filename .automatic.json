@@ -1,8 +1,6 @@
 {
   "agents": [
     "claude",
-    "opencode",
-    "codex",
     "cursor"
   ],
   "contexts": [
@@ -14,16 +12,16 @@
   "file_rules": {
     "_project": [
       "automatic-service",
-      "automatic-process",
-      "automatic-general",
-      "automatic-prose",
-      "automatic-code",
       "local-git-rules",
-      "thinking-effort",
-      "automatic-workflow",
       "local-rules",
       "common-docs-documentation",
-      "common-docs-index"
+      "common-docs-index",
+      "automatic-choosing-subagents",
+      "compact-process",
+      "compact-code",
+      "compact-general",
+      "compact-prose",
+      "thinking-effort"
     ]
   },
   "id": "bace4c91-4f66-415a-b426-980eeb5db523",
@@ -36,131 +34,15 @@
     "harmony-runner",
     "nightowl",
     "better-stack",
-    "aikido-security",
     "linear-aurabox",
     "github"
   ],
   "name": "harmony-proxy",
-  "profile_contributions": {
-    "General": {
-      "agents": [
-        "claude",
-        "codex",
-        "cursor",
-        "opencode"
-      ],
-      "mcp_servers": [
-        "github"
-      ],
-      "rules": [
-        "automatic-service",
-        "automatic-process",
-        "automatic-code",
-        "automatic-general",
-        "automatic-prose",
-        "local-git-rules",
-        "thinking-effort",
-        "automatic-workflow",
-        "local-rules"
-      ]
-    },
-    "Runbeam": {
-      "skills": [
-        "harmony-pipeline-builder",
-        "harmony-runner"
-      ]
-    }
-  },
   "profiles": [
     "General",
     "Runbeam"
   ],
   "providers": [],
-  "skill_collections": {
-    "automatic": "automatic-skills",
-    "automatic-code-review": "automatic-skills",
-    "automatic-debugging": "automatic-skills",
-    "automatic-documentation": "automatic-skills",
-    "automatic-performance": "automatic-skills",
-    "automatic-refactoring": "automatic-skills",
-    "automatic-security-review": "automatic-skills",
-    "automatic-testing": "automatic-skills",
-    "linear": "davila7/claude-code-templates"
-  },
-  "skill_sources": {
-    "automatic": {
-      "id": "automatic/automatic-app/automatic",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "automatic-code-review": {
-      "id": "automatic/automatic-app/automatic-code-review",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "automatic-debugging": {
-      "id": "automatic/automatic-app/automatic-debugging",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "automatic-documentation": {
-      "id": "automatic/automatic-app/automatic-documentation",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "automatic-performance": {
-      "id": "automatic/automatic-app/automatic-performance",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "automatic-refactoring": {
-      "id": "automatic/automatic-app/automatic-refactoring",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "automatic-security-review": {
-      "id": "automatic/automatic-app/automatic-security-review",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "automatic-testing": {
-      "id": "automatic/automatic-app/automatic-testing",
-      "kind": "bundled",
-      "source": "automatic/automatic-app"
-    },
-    "common-docs-find": {
-      "id": "velvet-tiger/common-docs/common-docs-find",
-      "kind": "github",
-      "source": "velvet-tiger/common-docs"
-    },
-    "common-docs-scaffold": {
-      "id": "velvet-tiger/common-docs/common-docs-scaffold",
-      "kind": "github",
-      "source": "velvet-tiger/common-docs"
-    },
-    "common-docs-write": {
-      "id": "velvet-tiger/common-docs/common-docs-write",
-      "kind": "github",
-      "source": "velvet-tiger/common-docs"
-    },
-    "git-commit": {
-      "id": "github/awesome-copilot/git-commit",
-      "kind": "github",
-      "source": "github/awesome-copilot"
-    },
-    "integration-testing": {
-      "id": "aj-geddes/useful-ai-prompts/integration-testing",
-      "installed_at": "2026-10-14T19:34:09.165564+00:00",
-      "installed_sha": "facc5962390fcee5ae2748084a66bdb419b181405d772b5ba5c03b1e730e7ccc",
-      "kind": "github",
-      "source": "aj-geddes/useful-ai-prompts"
-    },
-    "linear": {
-      "id": "davila7/claude-code-templates/linear",
-      "kind": "github",
-      "source": "davila7/claude-code-templates"
-    }
-  },
   "skills": [
     "automatic",
     "git-commit",
@@ -180,7 +62,9 @@
     "integration-testing",
     "common-docs-scaffold",
     "common-docs-write",
-    "common-docs-find"
+    "common-docs-find",
+    "subagent-coding-workflow",
+    "upgrade-dependencies"
   ],
   "tools": [
     "common-docs"

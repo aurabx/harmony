@@ -2,7 +2,7 @@
 title: FHIR ImagingStudy Pipeline Documentation
 description: How to build FHIR ImagingStudy resources from DICOM query results.
 status: active
-updated: 2025-11-30
+updated: 2026-11-22
 type: Integration
 ---
 
@@ -190,7 +190,7 @@ apply = "right"  # Transform backend response
 fail_on_error = true
 
 [backends.dicom_backend]
-service = "dicom"
+service = "dicom_scu"
 [backends.dicom_backend.options]
 local_aet = "HARMONY_SCU"
 aet = "PACSCLINIC"
@@ -224,7 +224,7 @@ path_prefix = "/ImagingStudy"
 type = "fhir_imagingstudy"
 
 [backends.dicom_backend]
-service = "dicom"
+service = "dicom_scu"
 [backends.dicom_backend.options]
 local_aet = "HARMONY_SCU"
 aet = "PACSCLINIC"

@@ -2,7 +2,7 @@
 title: Producing and Consuming Commands
 description: How endpoints produce commands, how backends consume them, and the command parameter and builder APIs.
 status: active
-updated: 2026-10-24
+updated: 2026-12-10
 type: Architecture
 related:
   - architecture/commands.md
@@ -79,7 +79,7 @@ let command = match dimse_op.as_str() {
 
 `Operation::dimse_op()` gives the reverse mapping. It returns `None` for operations with no DIMSE service.
 
-The operation is not stored in envelope metadata. Between two Harmony instances, the `dicom_to_http` middleware carries it in the `x-dimse-op` HTTP header. The DICOM backends read the `Command` first and that header second.
+The operation is not stored in envelope metadata. Between two Harmony instances, the `dicom_to_http` middleware carries it in the `x-dimse-op` HTTP header. The DICOM backends read the `Command` first and that header second. Any HTTP client can send that header, so the `dicom_scu` and `dicom_scu_streaming` backends check the resolved operation against their `allowed_operations` option. See [Limiting operations](../configuration/backends-dicom-storage.md#limiting-operations).
 
 ## Consuming Commands (Backends)
 

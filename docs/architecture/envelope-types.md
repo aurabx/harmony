@@ -2,10 +2,11 @@
 title: Envelope Types
 description: Field reference for RequestEnvelope, ResponseEnvelope, and ProtocolCtx.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Architecture
 related:
   - architecture/envelope.md
+  - adr/0001-in-process-values.md
 ---
 
 # Envelope Types
@@ -27,6 +28,7 @@ pub struct RequestEnvelope<T> {
     pub original_data: T,
     pub normalized_data: Option<serde_json::Value>,
     pub normalized_snapshot: Option<serde_json::Value>,
+    pub in_process: RequestInProcess,
 }
 ```
 
@@ -41,6 +43,7 @@ pub struct RequestEnvelope<T> {
 | `original_data` | `T` (generic) | Raw protocol payload (bytes, JSON, DICOM dataset, etc.) |
 | `normalized_data` | `Option<serde_json::Value>` | JSON representation of `original_data` |
 | `normalized_snapshot` | `Option<serde_json::Value>` | Pre-transform snapshot for debugging |
+| `in_process` | `RequestInProcess` | Values that only code in this process sets. See [In-process values](#in-process-values). |
 
 ### RequestDetails
 
@@ -128,6 +131,7 @@ pub struct ResponseEnvelope<T> {
     pub response_details: ResponseDetails,
     pub original_data: T,
     pub normalized_data: Option<serde_json::Value>,
+    pub in_process: ResponseInProcess,
 }
 ```
 
@@ -138,6 +142,30 @@ pub struct ResponseEnvelope<T> {
 | `response_details` | `ResponseDetails` | Status code, headers, metadata |
 | `original_data` | `T` (generic) | Response payload |
 | `normalized_data` | `Option<serde_json::Value>` | JSON representation of response |
+| `in_process` | `ResponseInProcess` | Values that only code in this process sets. See [In-process values](#in-process-values). |
+
+## In-process values
+
+Some values must never come from a request or a response body. A host path is the main case. Each envelope holds these in one bundle: `RequestInProcess` on the request and `ResponseInProcess` on the response.
+
+- Serde skips the bundle, so no JSON body can fill it.
+- Each value in it has a constructor that only code in this crate can call.
+- Code that needs such a value reads it from the bundle, never from `normalized_data` or `original_data`.
+- A new value of this kind goes into the bundle, not onto the envelope. [ADR 0001](../adr/0001-in-process-values.md) records why.
+
+| Bundle | Field | Type | Set by | Read by |
+|--------|-------|------|--------|---------|
+| `RequestInProcess` | `local_instance` | `Option<LocalInstanceFile>` | The DIMSE adapter, for each C-STORE instance it receives | `dicom_to_dicomweb` and the `storage` backend with `content = "dicom_part10"` |
+| `RequestInProcess` | `local_study` | `Option<LocalStudyFolder>` | The DIMSE adapter's study collector, once for each claimed study of a `store_unit = "study"` endpoint ([ADR 0002](../adr/0002-dimse-study-collection.md)) | `dimse_to_jmix` |
+| `ResponseInProcess` | `retrieved_folder` | `Option<RetrievedFolder>` | The `dicom_scu` backend, for each C-GET or C-MOVE | `dicomweb_bridge`, `jmix_builder` and the DIMSE SCP adapter |
+
+The executor gives the request middleware chain a copy of `RequestInProcess`, so middleware can read the local instance. The backend gets the executor's own copy, so middleware cannot point it at another file. If middleware rewrites the request body, the backend gets no local instance and uses the new body.
+
+`LocalStudyFolder` gives two folders inside the study's claim. `instances_dir()` holds the study's Part 10 instances. `package_dir()` is where middleware may build a package. It survives a failed run, so `dimse_to_jmix` reuses its package on a retry. `package_zip()` gives the finished package's ZIP, from the record `dimse_to_jmix` keeps in `package_dir()`. `jmix_backend` streams that file from disk as the body of the study's Store, so a large study is never held in memory.
+
+If middleware rewrites the request body, the backend gets no `local_study`, as it gets no `local_instance`, and sends the new body. `dimse_to_jmix` leaves the body alone for this reason.
+
+`dicom_to_dicomweb` sends the instance, and `dimse_to_jmix` packages the study, as the DIMSE adapter received them. A middleware earlier in the chain that changes `dataset`, such as a `transform` that removes patient tags, does not change what they send. They do not de-identify the instance.
 
 ### ResponseDetails
 

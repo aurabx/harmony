@@ -1,9 +1,12 @@
 use crate::adapters::dimse::envelope_unwrapper::{unwrap_response, UnwrappedContent};
 use crate::adapters::dimse::status_mapper;
+use crate::adapters::dimse::study_collector::{
+    staging_key, RunFailure, StudyCollectionError, StudyCollector, StudyRun, StudyRunner,
+};
 use crate::config::config::Config;
 use crate::globals::{get_config, get_storage};
 use crate::models::envelope::command::{Command, Operation};
-use crate::models::envelope::envelope::{LocalInstanceFile, ResponseEnvelope};
+use crate::models::envelope::envelope::{LocalInstanceFile, RequestInProcess, ResponseEnvelope};
 use crate::models::middleware::types::policies::IpAccessRules;
 use crate::models::middleware::DicomObjectNotFound;
 use crate::models::protocol::{Protocol, ProtocolCtx};
@@ -239,8 +242,7 @@ impl InlineInstance {
 /// failure, an early error, or a success. Without this, a denied client could
 /// fill the disk and leave unvetted PHI on it.
 ///
-/// A missing file is not an error. `dimse_to_jmix` moves the file into its
-/// staging folder while the pipeline runs.
+/// A missing file is not an error.
 struct StoredInstanceCopy {
     path: PathBuf,
     kept: bool,
@@ -286,6 +288,9 @@ impl Drop for StoredInstanceCopy {
 pub struct PipelineQueryProvider {
     pipeline: String,
     endpoint: String,
+    /// Set for an endpoint with `store_unit = "study"`. A C-STORE then goes
+    /// into the collector instead of running the pipeline.
+    study_collector: Option<Arc<StudyCollector>>,
 }
 
 impl PipelineQueryProvider {
@@ -293,7 +298,14 @@ impl PipelineQueryProvider {
         Self {
             pipeline: pipeline.into(),
             endpoint: endpoint.into(),
+            study_collector: None,
         }
+    }
+
+    /// Send this endpoint's C-STOREs to `collector`, when it has one.
+    pub(crate) fn with_study_collector(mut self, collector: Option<Arc<StudyCollector>>) -> Self {
+        self.study_collector = collector;
+        self
     }
 
     /// Whether a peer at `ip` may open an association, judged by this
@@ -359,9 +371,9 @@ impl PipelineQueryProvider {
     ///
     /// Converts DIMSE operation to protocol context, builds envelope via service,
     /// executes pipeline, and returns response envelope.
-    /// `local_instance` is the adapter's copy of a received C-STORE
-    /// instance. It is set only for a backend that reads it (see
-    /// `store_attaches_local_instance`).
+    /// `in_process` holds the adapter's copy of a received C-STORE instance,
+    /// or the folder of a collected study. Middleware and backends read them
+    /// from there, never from a path in the body.
     ///
     /// Returns `None` when the request matched nothing (see `is_no_match`).
     async fn run(
@@ -369,38 +381,13 @@ impl PipelineQueryProvider {
         config: &Config,
         command: Command,
         body: serde_json::Value,
-        mut meta: HashMap<String, String>,
-        local_instance: Option<LocalInstanceFile>,
+        meta: HashMap<String, String>,
+        in_process: RequestInProcess,
     ) -> DimseResult<Option<ResponseEnvelope<Vec<u8>>>> {
-        // Resolve endpoint service and options
-        let endpoint = config.endpoints.get(&self.endpoint).ok_or_else(|| {
-            DimseError::operation_failed(format!("Unknown endpoint '{}'", self.endpoint))
-        })?;
-        let service = endpoint
-            .resolve_service()
-            .map_err(|e| DimseError::operation_failed(format!("Resolve service failed: {}", e)))?;
-        let options_owned: HashMap<String, serde_json::Value> =
-            endpoint.options.clone().unwrap_or_default();
-        let options = &options_owned;
-
-        // Build ProtocolCtx for DIMSE with typed Command.
-        // The Command is the single source of truth for the operation.
-        meta.insert("protocol".into(), "dimse".into());
         let operation = command.operation;
-        let ctx = ProtocolCtx {
-            protocol: Protocol::Dimse,
-            payload: serde_json::to_vec(&body).unwrap_or_default(),
-            meta,
-            attrs: serde_json::json!({}),
-            command: Some(command),
-        };
-
-        // Let the service build the request envelope
-        let mut request_envelope = service
-            .build_protocol_envelope(ctx.clone(), options)
-            .await
-            .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
-        request_envelope.local_instance = local_instance;
+        let (request_envelope, ctx) = self
+            .build_request(config, command, body, meta, in_process)
+            .await?;
 
         // Get pipeline configuration
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
@@ -422,6 +409,49 @@ impl PipelineQueryProvider {
                 PipelineFailure::Failed(error) => Err(error),
             },
         }
+    }
+
+    /// Build the request envelope and protocol context for one DIMSE
+    /// operation through this provider's endpoint.
+    async fn build_request(
+        &self,
+        config: &Config,
+        command: Command,
+        body: serde_json::Value,
+        mut meta: HashMap<String, String>,
+        in_process: RequestInProcess,
+    ) -> DimseResult<(
+        crate::models::envelope::envelope::RequestEnvelope<Vec<u8>>,
+        ProtocolCtx,
+    )> {
+        // Resolve endpoint service and options
+        let endpoint = config.endpoints.get(&self.endpoint).ok_or_else(|| {
+            DimseError::operation_failed(format!("Unknown endpoint '{}'", self.endpoint))
+        })?;
+        let service = endpoint
+            .resolve_service()
+            .map_err(|e| DimseError::operation_failed(format!("Resolve service failed: {}", e)))?;
+        let options: HashMap<String, serde_json::Value> =
+            endpoint.options.clone().unwrap_or_default();
+
+        // Build ProtocolCtx for DIMSE with typed Command.
+        // The Command is the single source of truth for the operation.
+        meta.insert("protocol".into(), "dimse".into());
+        let ctx = ProtocolCtx {
+            protocol: Protocol::Dimse,
+            payload: serde_json::to_vec(&body).unwrap_or_default(),
+            meta,
+            attrs: serde_json::json!({}),
+            command: Some(command),
+        };
+
+        // Let the service build the request envelope
+        let mut request_envelope = service
+            .build_protocol_envelope(ctx.clone(), &options)
+            .await
+            .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
+        request_envelope.in_process = in_process;
+        Ok((request_envelope, ctx))
     }
 
     /// Execute a DIMSE operation through the pipeline with streaming support
@@ -549,6 +579,7 @@ impl PipelineQueryProvider {
         command: Command,
         body: serde_json::Value,
         mut meta: HashMap<String, String>,
+        in_process: RequestInProcess,
     ) -> DimseResult<ResponseEnvelope<Vec<u8>>> {
         use futures_util::StreamExt;
 
@@ -573,10 +604,11 @@ impl PipelineQueryProvider {
             command: Some(command),
         };
 
-        let request_envelope = service
+        let mut request_envelope = service
             .build_protocol_envelope(ctx.clone(), options)
             .await
             .map_err(|e| DimseError::operation_failed(format!("Envelope build failed: {}", e)))?;
+        request_envelope.in_process = in_process;
 
         let pipeline_cfg = config.pipelines.get(&self.pipeline).ok_or_else(|| {
             DimseError::operation_failed(format!("Pipeline '{}' not found", self.pipeline))
@@ -661,36 +693,11 @@ impl PipelineQueryProvider {
             })
     }
 
-    /// True when the pipeline's backend copies the adapter's file itself: a
-    /// `storage` backend with `content = "dicom_part10"`. It gets the file as
-    /// `RequestEnvelope::local_instance` and streams it, so a large instance
-    /// is never held in memory.
-    fn store_attaches_local_instance(
-        pipeline: &crate::models::pipelines::config::Pipeline,
-        config: &crate::config::config::Config,
-    ) -> bool {
-        let Some(backend) = pipeline
-            .backends
-            .first()
-            .and_then(|name| config.backends.get(name))
-        else {
-            return false;
-        };
-        backend.service.eq_ignore_ascii_case("storage")
-            && backend
-                .options
-                .as_ref()
-                .and_then(|options| options.get("content"))
-                .and_then(|content| content.as_str())
-                == Some(crate::models::services::types::storage::CONTENT_DICOM_PART10)
-    }
-
     /// Build the pipeline body for one received C-STORE instance.
     ///
-    /// The `file` key holds the path of the Part 10 copy on this host.
-    /// Middleware that runs in this process (`dicom_to_dicomweb`,
-    /// `dimse_to_jmix`) reads it. `inline_instance` adds the instance itself
-    /// as `part10_b64` plus its `transfer_syntax_uid`.
+    /// The body holds no host path. Code in this process reads the Part 10
+    /// copy from `RequestInProcess::local_instance`. `inline_instance` adds
+    /// the instance itself as `part10_b64` plus its `transfer_syntax_uid`.
     ///
     /// The key is not `body_b64`. The executor sends any rewritten body that
     /// has a `body_b64` key as raw bytes, which would replace the JSON that a
@@ -698,7 +705,6 @@ impl PipelineQueryProvider {
     fn build_store_body(
         sop_class_uid: Option<&str>,
         dicom_json: Option<serde_json::Value>,
-        temp_file: &std::path::Path,
         inline_instance: Option<InlineInstance>,
     ) -> serde_json::Value {
         let mut body = serde_json::json!({
@@ -708,8 +714,7 @@ impl PipelineQueryProvider {
                 "priority": "MEDIUM",
                 "direction": "REQUEST"
             },
-            "dataset": dicom_json,
-            "file": temp_file.to_string_lossy()
+            "dataset": dicom_json
         });
         if let Some(instance) = inline_instance {
             body["part10_b64"] = serde_json::Value::String(instance.part10_b64);
@@ -806,6 +811,164 @@ impl PipelineQueryProvider {
         )))
     }
 
+    /// Run a C-STORE pipeline, for one instance or a whole study, and decide
+    /// from its response whether the store reached its destination.
+    ///
+    /// `streaming` dispatches to the streaming executor, for a pipeline whose
+    /// backend needs it.
+    async fn run_store(
+        &self,
+        config: &Config,
+        streaming: bool,
+        body: serde_json::Value,
+        meta: HashMap<String, String>,
+        in_process: RequestInProcess,
+    ) -> DimseResult<()> {
+        let command = Command::new(Operation::Store).with_source("dimse_adapter");
+        let response = if streaming {
+            tracing::info!("Using streaming pipeline for C-STORE");
+            self.run_streaming_response(config, command, body, meta, in_process)
+                .await?
+        } else {
+            self.run(config, command, body, meta, in_process)
+                .await?
+                .ok_or_else(|| PipelineFailure::NoMatches.into_error())?
+        };
+        Self::check_store_response(&response)
+    }
+
+    /// Answer a C-STORE for a `store_unit = "study"` endpoint by writing the
+    /// instance into its study folder. The pipeline runs later, once for the
+    /// study (see `study_collector`). The peer was already admitted by
+    /// `admit_peer`.
+    async fn store_into_study(
+        collector: &Arc<StudyCollector>,
+        peer_addr: SocketAddr,
+        dataset: DatasetStream,
+    ) -> DimseResult<()> {
+        let ds_meta = dataset.metadata();
+        let study_uid = ds_meta.study_instance_uid.clone().ok_or_else(|| {
+            DimseError::operation_failed("C-STORE has no StudyInstanceUID to collect the study by")
+        })?;
+        let sop_uid = ds_meta
+            .sop_instance_uid
+            .clone()
+            .ok_or_else(|| DimseError::operation_failed("C-STORE has no SOP Instance UID"))?;
+        let calling_ae = ds_meta.calling_ae_title.clone().unwrap_or_default();
+        let key = staging_key(&study_uid, &peer_addr.ip().to_string(), &calling_ae);
+
+        // Held until staging ends, on every path, so a sweep never claims a
+        // study while one of its instances is still being written.
+        let _in_flight = collector.begin_store(&key);
+
+        // Removed on drop, after the instance is linked into its study.
+        let stored_copy = StoredInstanceCopy::new(
+            dataset
+                .to_temp_file(&collector.incoming_dir())
+                .await
+                .map_err(|e| DimseError::operation_failed(format!("store dataset: {}", e)))?,
+        );
+        let instance = stored_copy.path().to_path_buf();
+        let collector = Arc::clone(collector);
+        let mut peer = peer_meta(peer_addr);
+        peer.insert("calling_ae_title".to_string(), calling_ae);
+        let staged = tokio::task::spawn_blocking(move || {
+            collector.stage(&instance, &key, &study_uid, &sop_uid, peer)
+        })
+        .await
+        .map_err(|e| {
+            DimseError::operation_failed(format!("C-STORE study staging stopped: {}", e))
+        })?;
+        match staged {
+            Ok(()) => Ok(()),
+            // PS3.4 B.2.3: Refused, Out of Resources.
+            Err(e @ StudyCollectionError::StudyFull { .. }) => Err(DimseError::status(
+                0xA700,
+                format!("C-STORE study staging refused: {}", e),
+            )),
+            Err(e) => Err(DimseError::operation_failed(format!(
+                "C-STORE study staging failed: {}",
+                e
+            ))),
+        }
+    }
+
+    /// Run the pipeline once for a collected study and judge its result.
+    ///
+    /// The body describes the study and holds no host path. Middleware
+    /// reads the study folder from `RequestInProcess::local_study`. The
+    /// outcome holds only a kind and a status, never the receiver's text, so
+    /// the collector cannot log patient data from it.
+    pub(crate) async fn run_study(&self, config: &Config, run: StudyRun) -> Result<(), RunFailure> {
+        let setup = |_: DimseError| RunFailure::Failed {
+            kind: "pipeline setup",
+            status: None,
+        };
+        let pipeline_cfg = config
+            .pipelines
+            .get(&self.pipeline)
+            .ok_or(RunFailure::Failed {
+                kind: "pipeline not found",
+                status: None,
+            })?;
+        tracing::info!(
+            "Running pipeline '{}' once for collected study claim {} ({} instance(s))",
+            self.pipeline,
+            run.claim_id,
+            run.instance_count
+        );
+        let body = serde_json::json!({
+            "store_unit": "study",
+            "instance_count": run.instance_count,
+        });
+        let in_process = RequestInProcess {
+            local_study: Some(run.local_study),
+            ..Default::default()
+        };
+        let command = Command::new(Operation::Store).with_source("dimse_adapter");
+        let (request, ctx) = self
+            .build_request(config, command, body, run.meta, in_process)
+            .await
+            .map_err(setup)?;
+
+        let result = if PipelineExecutor::is_streaming_pipeline(pipeline_cfg, config) {
+            Self::execute_streaming_to_last(request, &self.pipeline, pipeline_cfg, config, &ctx)
+                .await
+        } else {
+            PipelineExecutor::execute(request, &self.pipeline, pipeline_cfg, config, &ctx).await
+        };
+        study_run_outcome(result)
+    }
+
+    /// Run a streaming pipeline and keep its last envelope.
+    async fn execute_streaming_to_last(
+        request: crate::models::envelope::envelope::RequestEnvelope<Vec<u8>>,
+        pipeline_name: &str,
+        pipeline_cfg: &crate::models::pipelines::config::Pipeline,
+        config: &Config,
+        ctx: &ProtocolCtx,
+    ) -> Result<ResponseEnvelope<Vec<u8>>, PipelineError> {
+        use futures_util::StreamExt;
+        let mut stream =
+            PipelineExecutor::execute_streaming(request, pipeline_name, pipeline_cfg, config, ctx)
+                .await?;
+        let mut last = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(envelope) => last = Some(envelope),
+                Err(e) => {
+                    return Err(PipelineError::BackendError(format!(
+                        "Streaming pipeline yielded error: {}",
+                        e
+                    )))
+                }
+            }
+        }
+        last.ok_or_else(|| {
+            PipelineError::BackendError("Streaming pipeline produced no response envelopes".into())
+        })
+    }
+
     /// The datasets for a `run` result. A run that matched nothing has none.
     async fn run_result_to_datasets(
         response: Option<ResponseEnvelope<Vec<u8>>>,
@@ -855,6 +1018,10 @@ impl PipelineQueryProvider {
             ));
         }
 
+        // The backend's own record of a C-GET or C-MOVE folder. A body can
+        // never name a folder: any upstream can write a body.
+        let retrieved_folder = response.in_process.retrieved_folder.clone();
+
         // Try to parse response body as JSON
         let json_data = if let Some(normalized) = response.normalized_data {
             normalized
@@ -877,6 +1044,20 @@ impl PipelineQueryProvider {
                     operation, reason
                 ),
             ));
+        }
+
+        if let Some(folder) = retrieved_folder {
+            if folder.path().is_dir() {
+                tracing::debug!(
+                    "response_to_datasets: reading DICOM files from folder: {:?}",
+                    folder.path()
+                );
+                return Self::folder_to_datasets(folder.path());
+            }
+            tracing::warn!(
+                "response_to_datasets: retrieved folder does not exist or is not a directory: {:?}",
+                folder.path()
+            );
         }
 
         // Use envelope unwrapper to extract clean DICOM content
@@ -904,13 +1085,6 @@ impl PipelineQueryProvider {
                 );
                 let dataset = Self::binary_to_dataset(&bytes)?;
                 Ok(vec![dataset])
-            }
-            UnwrappedContent::FolderPath(folder_path) => {
-                tracing::debug!(
-                    "response_to_datasets: reading DICOM files from folder: {:?}",
-                    folder_path
-                );
-                Self::folder_to_datasets(&folder_path)
             }
             UnwrappedContent::Empty => {
                 tracing::debug!("response_to_datasets: no content to convert");
@@ -1123,7 +1297,9 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
             tracing::info!("Using streaming pipeline for C-FIND");
             self.run_streaming(&config, command, body, meta).await
         } else {
-            let response_envelope = self.run(&config, command, body, meta, None).await?;
+            let response_envelope = self
+                .run(&config, command, body, meta, RequestInProcess::default())
+                .await?;
             let datasets = Self::run_result_to_datasets(response_envelope, operation).await?;
             Ok(dataset_stream_from_vec(datasets))
         }
@@ -1162,7 +1338,7 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
                 Command::new(Operation::Move).with_source("dimse_adapter"),
                 body,
                 meta,
-                None,
+                RequestInProcess::default(),
             )
             .await?;
 
@@ -1212,7 +1388,9 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
                 self.run_streaming(&config, command, body, meta).await?,
             ))
         } else {
-            let response_envelope = self.run(&config, command, body, meta, None).await?;
+            let response_envelope = self
+                .run(&config, command, body, meta, RequestInProcess::default())
+                .await?;
             let datasets = Self::run_result_to_datasets(response_envelope, operation).await?;
             Ok(RetrieveStream::from_vec(datasets))
         }
@@ -1228,6 +1406,10 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
     }
 
     async fn store(&self, peer_addr: SocketAddr, dataset: DatasetStream) -> DimseResult<()> {
+        if let Some(collector) = &self.study_collector {
+            return Self::store_into_study(collector, peer_addr, dataset).await;
+        }
+
         // Resolve storage directory using global storage backend if available, otherwise fallback
         let target_dir = if let Some(storage) = get_storage() {
             // For filesystem backend, ensure_dir_str returns the full path
@@ -1316,24 +1498,15 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
         let body = Self::build_store_body(
             ds_meta.sop_class_uid.as_deref(),
             dicom_json,
-            temp_file,
             inline_instance,
         );
 
-        let command = Command::new(Operation::Store).with_source("dimse_adapter");
-        let response = if streaming {
-            tracing::info!("Using streaming pipeline for C-STORE");
-            self.run_streaming_response(&config, command, body, meta)
-                .await?
-        } else {
-            let local_instance = Self::store_attaches_local_instance(pipeline_cfg, &config)
-                .then(|| LocalInstanceFile::new(temp_file.to_path_buf()));
-            self.run(&config, command, body, meta, local_instance)
-                .await?
-                .ok_or_else(|| PipelineFailure::NoMatches.into_error())?
+        let in_process = RequestInProcess {
+            local_instance: Some(LocalInstanceFile::new(temp_file.to_path_buf())),
+            ..Default::default()
         };
-
-        Self::check_store_response(&response)?;
+        self.run_store(&config, streaming, body, meta, in_process)
+            .await?;
         // A dicom_scp pipeline with no backend uses this copy as its store
         // (AURA-2083, tests/dicom/cstore_filesystem.rs). `pipeline_cfg` is from
         // the snapshot the pipeline ran with, so a reload during the store
@@ -1342,6 +1515,85 @@ impl dimse::scp::QueryProvider for PipelineQueryProvider {
             stored_copy.keep();
         }
         Ok(())
+    }
+}
+
+/// Whether `error` is a refusal by local configuration.
+///
+/// The `policies` middleware raises these four errors. A DICOM backend also
+/// raises `AccessDenied` for an operation its `allowed_operations` does not
+/// list. Nothing else raises them. A retry of
+/// the same study would meet the same refusal, so such a run skips its
+/// retries and moves the study to `failed/`. Nothing deletes the study.
+/// A status that a backend returns, even 401, 403 or 429, is not a refusal
+/// here: it is often a credential problem or a passing limit, so it keeps
+/// its retries.
+fn is_local_policy_denial(error: &PipelineError) -> bool {
+    use crate::models::middleware::{
+        AccessDenied, ContentTypeDenied, MethodDenied, RateLimitExceeded,
+    };
+    let PipelineError::MiddlewareError(e) = error else {
+        return false;
+    };
+    e.downcast_ref::<AccessDenied>().is_some()
+        || e.downcast_ref::<RateLimitExceeded>().is_some()
+        || e.downcast_ref::<MethodDenied>().is_some()
+        || e.downcast_ref::<ContentTypeDenied>().is_some()
+}
+
+/// Judge the pipeline result of a study run.
+///
+/// A refusal by the local `policies` middleware is `Denied`, with the HTTP
+/// status the HTTP adapter would give it. Every other failure, including any
+/// status a backend returned, is `Failed`, with a kind and the status only.
+fn study_run_outcome(
+    result: Result<ResponseEnvelope<Vec<u8>>, PipelineError>,
+) -> Result<(), RunFailure> {
+    match result {
+        Err(error) => {
+            let status =
+                crate::adapters::http::router::map_pipeline_error_to_status(&error).as_u16();
+            if is_local_policy_denial(&error) {
+                Err(RunFailure::Denied { status })
+            } else {
+                Err(RunFailure::Failed {
+                    kind: "pipeline error",
+                    status: Some(status),
+                })
+            }
+        }
+        Ok(response) => {
+            let status = response.response_details.status;
+            PipelineQueryProvider::check_store_response(&response).map_err(|_| RunFailure::Failed {
+                kind: "store rejected",
+                status: Some(status),
+            })
+        }
+    }
+}
+
+/// Runs a collected study through the endpoint's pipeline, under the config
+/// in force when the run starts.
+pub(crate) struct PipelineStudyRunner {
+    provider: PipelineQueryProvider,
+}
+
+impl PipelineStudyRunner {
+    pub(crate) fn new(pipeline: impl Into<String>, endpoint: impl Into<String>) -> Self {
+        Self {
+            provider: PipelineQueryProvider::new(pipeline, endpoint),
+        }
+    }
+}
+
+#[async_trait]
+impl StudyRunner for PipelineStudyRunner {
+    async fn run_study(&self, run: StudyRun) -> Result<(), RunFailure> {
+        let config = get_config().ok_or(RunFailure::Failed {
+            kind: "global config not set",
+            status: None,
+        })?;
+        self.provider.run_study(&config, run).await
     }
 }
 
@@ -1383,6 +1635,15 @@ impl MultiplexingQueryProvider {
     /// (enable_find, enable_store, etc.). The first endpoint to claim an
     /// operation wins; duplicates are logged as warnings.
     pub fn new(routes: Vec<(String, String, Vec<DimseOp>)>) -> Self {
+        Self::new_with_collectors(routes, &HashMap::new())
+    }
+
+    /// As `new`, with the study collector of each `(pipeline, endpoint)` in
+    /// study mode.
+    pub(crate) fn new_with_collectors(
+        routes: Vec<(String, String, Vec<DimseOp>)>,
+        collectors: &HashMap<(String, String), Arc<StudyCollector>>,
+    ) -> Self {
         assert!(
             !routes.is_empty(),
             "MultiplexingQueryProvider requires at least one route"
@@ -1393,10 +1654,13 @@ impl MultiplexingQueryProvider {
         let mut all: Vec<Arc<PipelineQueryProvider>> = Vec::new();
 
         for (pipeline, endpoint, ops) in routes {
-            let provider = Arc::new(PipelineQueryProvider::new(
-                pipeline.clone(),
-                endpoint.clone(),
-            ));
+            let collector = collectors
+                .get(&(pipeline.clone(), endpoint.clone()))
+                .cloned();
+            let provider = Arc::new(
+                PipelineQueryProvider::new(pipeline.clone(), endpoint.clone())
+                    .with_study_collector(collector),
+            );
 
             if fallback.is_none() {
                 fallback = Some(Arc::clone(&provider));
@@ -2073,7 +2337,7 @@ module = ""
     }
 
     #[test]
-    fn test_part10_storage_backend_gets_the_local_file_not_an_inline_copy() {
+    fn test_storage_backend_never_gets_an_inline_copy() {
         let needs = |content: Option<&str>| {
             let mut config = inline_config("storage", MiddlewareRef::None);
             let mut options = HashMap::new();
@@ -2087,36 +2351,26 @@ module = ""
                 .expect("backend present")
                 .options = Some(options);
             let pipeline = config.pipelines.get("store").expect("pipeline present");
-            (
-                PipelineQueryProvider::store_attaches_local_instance(pipeline, &config),
-                PipelineQueryProvider::store_needs_inline_instance(pipeline, &config),
-            )
+            PipelineQueryProvider::store_needs_inline_instance(pipeline, &config)
         };
 
-        assert_eq!(
-            needs(Some("dicom_part10")),
-            (true, false),
-            "the backend streams the file"
+        assert!(
+            !needs(Some("dicom_part10")),
+            "the backend streams the local file"
         );
-        assert_eq!(
-            needs(None),
-            (false, false),
-            "the backend writes the request body"
-        );
+        assert!(!needs(None), "the backend writes the request body");
     }
 
     #[test]
     fn test_store_body_carries_the_instance_only_when_inline() {
-        let temp_file = std::path::Path::new("/var/harmony/dimse/instance.dcm");
         let dataset = serde_json::json!({ "00100020": { "vr": "LO", "Value": ["PID1"] } });
 
         let local = PipelineQueryProvider::build_store_body(
             Some("1.2.840.10008.5.1.4.1.1.2"),
             Some(dataset.clone()),
-            temp_file,
             None,
         );
-        assert_eq!(local["file"], "/var/harmony/dimse/instance.dcm");
+        assert!(local.get("file").is_none(), "the body holds no host path");
         assert_eq!(local["dataset"], dataset);
         assert_eq!(
             local["command"]["sop_class_uid"],
@@ -2129,7 +2383,6 @@ module = ""
         let inline = PipelineQueryProvider::build_store_body(
             Some("1.2.840.10008.5.1.4.1.1.2"),
             Some(dataset),
-            temp_file,
             Some(InlineInstance {
                 part10_b64: "UGFydDEw".to_string(),
                 transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
@@ -2139,7 +2392,7 @@ module = ""
         // `body_b64` would make the executor replace any rewritten JSON body.
         assert!(inline.get("body_b64").is_none());
         assert_eq!(inline["transfer_syntax_uid"], "1.2.840.10008.1.2.1");
-        assert_eq!(inline["file"], "/var/harmony/dimse/instance.dcm");
+        assert!(inline.get("file").is_none(), "the body holds no host path");
     }
 
     // ── Streaming bridge hand-off ────────────────────────────────────────────
@@ -2297,6 +2550,76 @@ module = ""
         .expect("to_json failed")
         .to_bytes()
         .expect("to_bytes failed")
+    }
+
+    /// A unique folder under ./tmp holding one `.dcm` file, removed on drop.
+    struct FolderWithInstance(std::path::PathBuf);
+
+    impl FolderWithInstance {
+        fn new() -> Self {
+            let dir = std::path::PathBuf::from("./tmp")
+                .join(format!("retrieved-folder-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create folder");
+            std::fs::write(dir.join("instance.dcm"), b"not parsed here").expect("write file");
+            Self(dir)
+        }
+    }
+
+    impl Drop for FolderWithInstance {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_to_datasets_ignores_a_folder_path_in_the_body() {
+        // Any upstream can write a body. A local folder named there must not
+        // be sent to the DICOM peer.
+        let folder = FolderWithInstance::new();
+        let body = serde_json::json!({
+            "operation": "get",
+            "success": true,
+            "folder_path": folder.0.to_string_lossy(),
+        });
+        let envelope = backend_response_after_round_trip(
+            200,
+            Some("application/json"),
+            body.to_string().as_bytes(),
+        );
+        let datasets =
+            PipelineQueryProvider::response_to_datasets(envelope, Operation::Retrieve, false)
+                .await
+                .expect("the body is a valid empty result");
+        assert!(datasets.is_empty(), "read {} files", datasets.len());
+    }
+
+    #[tokio::test]
+    async fn response_to_datasets_reads_the_backend_retrieved_folder() {
+        let folder = FolderWithInstance::new();
+        let body = br#"{"operation":"get","success":true,"file_count":1}"#;
+        let mut envelope = ResponseEnvelope::from_backend_with_command(
+            bridge_request_details(),
+            200,
+            HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+            body.to_vec(),
+            None,
+            None,
+        );
+        envelope.in_process.retrieved_folder = Some(
+            crate::models::envelope::envelope::RetrievedFolder::new(folder.0.clone()),
+        );
+        // The executor's JSON round trip must keep the folder.
+        let envelope = envelope
+            .to_json()
+            .expect("to_json failed")
+            .to_bytes()
+            .expect("to_bytes failed");
+
+        let datasets =
+            PipelineQueryProvider::response_to_datasets(envelope, Operation::Retrieve, false)
+                .await
+                .expect("the folder converts to datasets");
+        assert_eq!(datasets.len(), 1);
     }
 
     #[tokio::test]
@@ -2766,15 +3089,15 @@ module = ""
             Some(serde_json::json!({
                 "operation": "store",
                 "success": false,
-                "error": "C-STORE to PACS@10.0.0.5:4242 failed: could not connect to server"
+                "error": "C-STORE failed"
             })),
         );
 
         let error = PipelineQueryProvider::check_store_response(&response)
             .expect_err("success:false must fail the store");
         assert!(
-            error.to_string().contains("could not connect to server"),
-            "the error should carry the receiver's reason: {}",
+            error.to_string().contains("\"C-STORE failed\""),
+            "the error should carry the receiver's message: {}",
             error
         );
     }
@@ -2795,9 +3118,7 @@ module = ""
         let not_stored = DicomScuStreamingBackend::build_store_response(
             &bridge_request_details(),
             &None,
-            &dimse::config::RemoteNode::new("PACS", "10.0.0.5", 4242),
             false,
-            Some("C-STORE to PACS@10.0.0.5:4242 failed: could not connect to server".to_string()),
             None,
             Some("1.2.3".to_string()),
         );
@@ -2844,8 +3165,8 @@ module = ""
         let error = PipelineQueryProvider::check_store_response(&last)
             .expect_err("a store the receiver could not complete must fail on the sender");
         assert!(
-            error.to_string().contains("could not connect to server"),
-            "the error should carry the receiver's reason: {}",
+            error.to_string().contains("\"C-STORE failed\""),
+            "the error should carry the receiver's fixed message: {}",
             error
         );
     }
@@ -2964,5 +3285,361 @@ module = ""
         drop(StoredInstanceCopy::new(path.clone()));
 
         assert!(!path.exists());
+    }
+
+    // ── Study run outcome ───────────────────────────────────────────────
+
+    #[test]
+    fn study_run_outcome_treats_a_policy_refusal_as_a_denial() {
+        use crate::models::middleware::{
+            AccessDenied, ContentTypeDenied, MethodDenied, RateLimitExceeded,
+        };
+        for (error, status) in [
+            (
+                Box::new(AccessDenied("ip".into())) as Box<dyn std::error::Error + Send + Sync>,
+                403,
+            ),
+            (Box::new(RateLimitExceeded("rate".into())), 429),
+            (Box::new(MethodDenied("GET".into())), 405),
+            (Box::new(ContentTypeDenied("zip".into())), 415),
+        ] {
+            assert_eq!(
+                study_run_outcome(Err(PipelineError::MiddlewareError(error))),
+                Err(RunFailure::Denied { status })
+            );
+        }
+    }
+
+    /// An upstream 401, 403 or 429 is a credential problem or a passing rate
+    /// limit. The study must be kept for a retry, never deleted.
+    #[test]
+    fn study_run_outcome_never_treats_an_upstream_status_as_a_denial() {
+        for status in [401u16, 403, 429] {
+            let mut response = store_response(None, None);
+            response.response_details.status = status;
+            assert_eq!(
+                study_run_outcome(Ok(response)),
+                Err(RunFailure::Failed {
+                    kind: "store rejected",
+                    status: Some(status)
+                })
+            );
+        }
+        // A backend error that names a denial status is not a policy denial.
+        assert!(matches!(
+            study_run_outcome(Err(PipelineError::BackendError("HTTP 403".into()))),
+            Err(RunFailure::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn study_run_outcome_keeps_other_failures_for_a_retry() {
+        assert_eq!(
+            study_run_outcome(Err(PipelineError::BackendError("down".into()))),
+            Err(RunFailure::Failed {
+                kind: "pipeline error",
+                status: Some(502)
+            })
+        );
+        for status in [307u16, 500] {
+            let mut response = store_response(None, None);
+            response.response_details.status = status;
+            assert_eq!(
+                study_run_outcome(Ok(response)),
+                Err(RunFailure::Failed {
+                    kind: "store rejected",
+                    status: Some(status)
+                }),
+                "a redirect the streamed upload could not follow fails the run"
+            );
+        }
+        assert_eq!(study_run_outcome(Ok(store_response(None, None))), Ok(()));
+    }
+
+    /// A receiver's error text can hold patient data. The outcome carries
+    /// only a kind and a status, so the collector's log never shows it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_receiver_error_body_never_reaches_the_study_log() {
+        let marker = "1.2.826.0.1.424242.555";
+        let response = store_response(
+            None,
+            Some(serde_json::json!({
+                "success": false,
+                "error": format!("PACS refused study {}", marker),
+            })),
+        );
+        let outcome = study_run_outcome(Ok(response));
+        assert_eq!(
+            outcome,
+            Err(RunFailure::Failed {
+                kind: "store rejected",
+                status: Some(200)
+            })
+        );
+
+        let text =
+            crate::adapters::dimse::study_collector::tests::failure_log(outcome, marker).await;
+
+        assert!(text.contains("store rejected"), "log: {text}");
+        assert!(!text.contains("424242"), "receiver text leaked: {text}");
+        assert!(
+            !text.contains("PACS refused"),
+            "receiver text leaked: {text}"
+        );
+    }
+
+    /// A study run that an `ip_deny`-only policy refuses (the implicit deny)
+    /// is a `Denied` run. The study is kept in `failed/`. This runs the real
+    /// pipeline.
+    #[tokio::test]
+    async fn a_local_policies_denial_of_a_study_run_is_a_denial() {
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let toml = r#"
+            [proxy]
+            id = "study-denial-test"
+
+            [network.default]
+            enable_wireguard = false
+            interface = "wg0"
+            [network.default.http]
+            bind_address = "127.0.0.1"
+            bind_port = 0
+
+            [pipelines.study]
+            networks = ["default"]
+            endpoints = ["scp"]
+            backends = []
+            middleware = ["deny_policy"]
+
+            [endpoints.scp]
+            service = "dicom_scp"
+            [endpoints.scp.options]
+            local_aet = "HARMONY_SCP"
+            port = 11198
+            enable_store = true
+            store_unit = "study"
+
+            [middleware.deny_policy]
+            type = "policies"
+            [middleware.deny_policy.options]
+            policies = ["deny"]
+
+            [policies.deny]
+            id = "deny"
+            name = "Deny loopback"
+            enabled = true
+            rules = ["deny_loopback"]
+
+            [rules.deny_loopback]
+            id = "deny_loopback"
+            name = "Deny loopback"
+            type = "ip_deny"
+            weight = 100
+            enabled = true
+            [rules.deny_loopback.options]
+            ip_addresses = ["127.0.0.0/8"]
+
+            [services.dicom_scp]
+            module = ""
+        "#;
+        let config: Config = toml::from_str(toml).expect("config");
+        let dir = tempfile::tempdir().unwrap();
+        let run = StudyRun {
+            claim_id: "claim-1".to_string(),
+            meta: HashMap::from([
+                ("remote_addr".to_string(), "127.0.0.1".to_string()),
+                ("StudyInstanceUID".to_string(), "1.2.3".to_string()),
+            ]),
+            instance_count: 1,
+            local_study: crate::models::envelope::envelope::LocalStudyFolder::new(
+                dir.path().join("instances"),
+                dir.path().join("package"),
+            ),
+        };
+
+        let outcome = PipelineQueryProvider::new("study", "scp")
+            .run_study(&config, run)
+            .await;
+
+        assert_eq!(outcome, Err(RunFailure::Denied { status: 403 }));
+        assert!(
+            crate::adapters::dimse::study_collector::tests::study_is_kept_after(outcome).await,
+            "a denied study is kept in failed/ with its instances"
+        );
+    }
+
+    /// A local `rate_limit` refusal is a denial. The study moves to
+    /// `failed/` and is kept, never deleted. This runs the real pipeline.
+    #[tokio::test]
+    async fn a_local_rate_limit_on_a_study_run_is_kept_in_failed() {
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let toml = r#"
+            [proxy]
+            id = "study-rate-limit-test"
+
+            [network.default]
+            enable_wireguard = false
+            interface = "wg0"
+            [network.default.http]
+            bind_address = "127.0.0.1"
+            bind_port = 0
+
+            [pipelines.study]
+            networks = ["default"]
+            endpoints = ["scp"]
+            backends = []
+            middleware = ["limit_policy"]
+
+            [endpoints.scp]
+            service = "dicom_scp"
+            [endpoints.scp.options]
+            local_aet = "HARMONY_SCP"
+            port = 11197
+            enable_store = true
+            store_unit = "study"
+
+            [middleware.limit_policy]
+            type = "policies"
+            [middleware.limit_policy.options]
+            policies = ["limit"]
+
+            [policies.limit]
+            id = "limit"
+            name = "One study a minute"
+            enabled = true
+            rules = ["allow_all_rule", "study_rate_limit"]
+
+            [rules.allow_all_rule]
+            id = "allow_all_rule"
+            name = "Allow all"
+            type = "allow_all"
+            weight = 100
+            enabled = true
+
+            [rules.study_rate_limit]
+            id = "study_rate_limit"
+            name = "Study rate limit"
+            type = "rate_limit"
+            weight = 90
+            enabled = true
+            [rules.study_rate_limit.options]
+            max_requests = 1
+            window_seconds = 60
+
+            [services.dicom_scp]
+            module = ""
+        "#;
+        let config: Config = toml::from_str(toml).expect("config");
+        let dir = tempfile::tempdir().unwrap();
+        // A peer address no other test uses, so the limit counts only these runs.
+        let peer = format!("10.{}.{}.{}", rand_octet(), rand_octet(), rand_octet());
+        let run = || StudyRun {
+            claim_id: "claim-1".to_string(),
+            meta: HashMap::from([
+                ("remote_addr".to_string(), peer.clone()),
+                ("StudyInstanceUID".to_string(), "1.2.3".to_string()),
+            ]),
+            instance_count: 1,
+            local_study: crate::models::envelope::envelope::LocalStudyFolder::new(
+                dir.path().join("instances"),
+                dir.path().join("package"),
+            ),
+        };
+        let provider = PipelineQueryProvider::new("study", "scp");
+
+        assert_eq!(provider.run_study(&config, run()).await, Ok(()));
+        let limited = provider.run_study(&config, run()).await;
+
+        assert_eq!(limited, Err(RunFailure::Denied { status: 429 }));
+        assert!(
+            crate::adapters::dimse::study_collector::tests::study_is_kept_after(limited).await,
+            "a rate-limited study is kept in failed/, never deleted"
+        );
+    }
+
+    fn rand_octet() -> u8 {
+        (uuid::Uuid::new_v4().as_u128() % 250) as u8 + 1
+    }
+
+    /// A `time_based` rule outside its window refuses the study run. The
+    /// study is kept in `failed/`. This runs the real pipeline.
+    #[tokio::test]
+    async fn a_time_based_refusal_of_a_study_run_keeps_the_study() {
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let toml = r#"
+            [proxy]
+            id = "study-time-window-test"
+
+            [network.default]
+            enable_wireguard = false
+            interface = "wg0"
+            [network.default.http]
+            bind_address = "127.0.0.1"
+            bind_port = 0
+
+            [pipelines.study]
+            networks = ["default"]
+            endpoints = ["scp"]
+            backends = []
+            middleware = ["window_policy"]
+
+            [endpoints.scp]
+            service = "dicom_scp"
+            [endpoints.scp.options]
+            local_aet = "HARMONY_SCP"
+            port = 11196
+            enable_store = true
+            store_unit = "study"
+
+            [middleware.window_policy]
+            type = "policies"
+            [middleware.window_policy.options]
+            policies = ["window"]
+
+            [policies.window]
+            id = "window"
+            name = "Only on 1 January 2000"
+            enabled = true
+            rules = ["past_window"]
+
+            [rules.past_window]
+            id = "past_window"
+            name = "Past window"
+            type = "time_based"
+            weight = 100
+            enabled = true
+            [rules.past_window.options]
+            allow_during_window = true
+            timezone = "UTC"
+            start_date = "2000-01-01"
+            end_date = "2000-01-02"
+
+            [services.dicom_scp]
+            module = ""
+        "#;
+        let config: Config = toml::from_str(toml).expect("config");
+        let dir = tempfile::tempdir().unwrap();
+        let run = StudyRun {
+            claim_id: "claim-1".to_string(),
+            meta: HashMap::from([
+                ("remote_addr".to_string(), "127.0.0.1".to_string()),
+                ("StudyInstanceUID".to_string(), "1.2.3".to_string()),
+            ]),
+            instance_count: 1,
+            local_study: crate::models::envelope::envelope::LocalStudyFolder::new(
+                dir.path().join("instances"),
+                dir.path().join("package"),
+            ),
+        };
+
+        let outcome = PipelineQueryProvider::new("study", "scp")
+            .run_study(&config, run)
+            .await;
+
+        assert_eq!(outcome, Err(RunFailure::Denied { status: 403 }));
+        assert!(
+            crate::adapters::dimse::study_collector::tests::study_is_kept_after(outcome).await,
+            "the refused study is kept in failed/"
+        );
     }
 }

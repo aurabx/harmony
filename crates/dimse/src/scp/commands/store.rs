@@ -7,6 +7,7 @@ use dicom_encoding::transfer_syntax::TransferSyntaxIndex;
 use dicom_object::{InMemDicomObject, StandardDataDictionary};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
 use dicom_ul::association::server::AsyncServerAssociation;
+use dicom_ul::association::Association;
 use tokio::net::TcpStream;
 use tracing::{debug, error};
 
@@ -65,6 +66,7 @@ pub async fn handle_c_store(
     // label the instance with a transfer syntax its pixel data does not match.
     let mut dataset = DatasetStream::from_object(obj);
     dataset.metadata_mut().transfer_syntax = Some(ts.uid().to_string());
+    dataset.metadata_mut().calling_ae_title = Some(association.peer_ae_title().trim().to_string());
 
     // Store the dataset
     match scp.query_provider.store(peer_addr, dataset).await {
@@ -80,11 +82,12 @@ pub async fn handle_c_store(
         }
         Err(e) => {
             error!("Failed to store dataset: {}", e);
-            // Send failure response (0xC000 = Error: Cannot Understand)
+            // A provider that names a status, such as 0xA700 for a full
+            // study, gets it. Any other failure is 0xC000 (Cannot Understand).
             response_builder::send_store_response(
                 association,
                 message_id,
-                0xC000,
+                e.status_code().unwrap_or(0xC000),
                 presentation_context_id,
             )
             .await

@@ -20,6 +20,7 @@ fn create_test_config() -> Config {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 
@@ -295,6 +296,7 @@ async fn test_backend_path_prefix_prepends_to_uri() {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 
@@ -363,6 +365,7 @@ async fn test_backend_path_prefix_with_base_url() {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 
@@ -427,6 +430,7 @@ async fn test_backend_without_path_prefix() {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 
@@ -602,6 +606,7 @@ mod mesh_ingress_auto_injection {
                 peer_ref: None,
                 connection: None,
                 authentication: None,
+                max_body_size: None,
             },
         );
         config.backends.insert(

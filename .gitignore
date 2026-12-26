@@ -77,13 +77,14 @@ examples/cstore-filesystem/data/
 /.agents/
 /.automatic/
 /.claude/
-/.codex/
 /.cursor/
 /.mcp.json
-/.opencode/
+/.worktreeinclude
 /AGENTS.md
+/CLAUDE.local.md
 /CLAUDE.md
-/opencode.json
 # END Automatic-managed
 
 /docker
+/.codex
+/.opencode

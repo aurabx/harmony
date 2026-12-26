@@ -2,7 +2,7 @@
 title: Config Hot-Reload Strategy
 description: How Harmony classifies configuration changes and applies them without a full restart.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Architecture
 related:
   - configuration/hot-reload.md
@@ -168,7 +168,7 @@ For each pending change, oldest first, the poller:
 
 The poller reports "applied" once the file is written. That is before any reload runs. If the reload then fails validation, or a network fails to restart, the failure appears only in the gateway log. Runbeam Cloud is never told.
 
-A pipeline change goes through a full reload, the same as any other save. There is no per-pipeline reload. Transform and mesh files land in unwatched directories, so they take effect on the next reload of a watched file.
+A pipeline change goes through a full reload, the same as any other save. There is no per-pipeline reload. Transform and mesh files land in unwatched directories, so writing them triggers no reload. A transform file applies on the next request that uses it, because the transform engine checks the spec file's modified time and size before each use. A mesh file applies on the next reload of a watched file.
 
 The poll interval comes from the primary provider's `poll_interval_secs`, read once at startup in `src/lib.rs`. It defaults to 30 seconds. `[management]` has no poll interval.
 

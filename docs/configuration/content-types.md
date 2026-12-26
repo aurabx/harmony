@@ -2,7 +2,7 @@
 title: Multi-Content-Type Support
 description: How Harmony parses JSON, XML, CSV, form data, multipart, and binary bodies.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -34,11 +34,15 @@ max_form_fields = 1000         # Maximum form fields
 ```
 
 **Defaults:**
-- `max_body_size`: 10MB (10,485,760 bytes)
+- `max_body_size`: 10MB (10,485,760 bytes), minimum 1,024
 - `max_csv_rows`: 10,000 rows
 - `max_xml_depth`: 100 levels
 - `max_multipart_files`: 10 files
 - `max_form_fields`: 1,000 fields
+
+`max_body_size` applies to every HTTP/1.1, HTTP/2 and HTTP/3 request before the pipeline runs. A request whose body, or declared `Content-Length`, is over the limit gets 413 Payload Too Large. An endpoint can set its own `max_body_size` to override the global value. See [endpoints.md](endpoints.md#request-body-size-limit).
+
+The other four limits are enforced at their default values only. Values set in `[proxy.content_limits]` are not applied to them yet.
 
 ### Example Configuration
 

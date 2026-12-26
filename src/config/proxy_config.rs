@@ -104,6 +104,10 @@ fn default_jwks_cache_duration_hours() -> u64 {
     24
 }
 
+/// Smallest accepted `max_body_size`, globally or on an endpoint. A smaller
+/// limit would reject most real requests, so it is treated as a config error.
+pub const MIN_MAX_BODY_SIZE: usize = 1024;
+
 /// Default maximum body size (10 MB)
 fn default_max_body_size() -> usize {
     10 * 1024 * 1024
@@ -151,8 +155,11 @@ impl ProxyConfig {
         }
 
         // Validate content limits
-        if self.content_limits.max_body_size == 0 {
-            return Err("proxy.content_limits.max_body_size must be greater than 0".to_string());
+        if self.content_limits.max_body_size < MIN_MAX_BODY_SIZE {
+            return Err(format!(
+                "proxy.content_limits.max_body_size must be at least {} bytes, got {}",
+                MIN_MAX_BODY_SIZE, self.content_limits.max_body_size
+            ));
         }
 
         if self.content_limits.max_csv_rows == 0 {

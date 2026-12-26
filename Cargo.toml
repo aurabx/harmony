@@ -139,6 +139,10 @@ name = "dicom_cstore_storage_backend"
 path = "tests/dicom/cstore_storage_backend.rs"
 
 [[test]]
+name = "dicom_study_jmix"
+path = "tests/dicom/dimse_study_jmix.rs"
+
+[[test]]
 name = "dicomweb_frames_qrscp"
 path = "tests/dicomweb/dicomweb_frames_qrscp.rs"
 

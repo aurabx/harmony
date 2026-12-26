@@ -65,6 +65,7 @@ fn make_test_config() -> Config {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 
@@ -84,6 +85,7 @@ fn make_test_config() -> Config {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 
@@ -196,6 +198,29 @@ async fn test_mesh_route_takes_priority() {
         StatusCode::OK,
         "Mesh route should match and return 200"
     );
+}
+
+/// A mesh ingress request is held to the body size limit. Linear: AURA-2664.
+#[tokio::test]
+#[serial_test::serial]
+async fn test_mesh_route_rejects_body_over_limit() {
+    let config = Arc::new(make_test_config());
+    let limit = config.proxy.content_limits.max_body_size;
+    harmony::globals::set_config(config.clone());
+    let router = build_network_router(config, "default").await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/r4/Patient")
+        .header("Host", "fhir.example.com")
+        .header("X-Forwarded-Proto", "https")
+        .header("Authorization", format!("Bearer {}", sign_mesh_token()))
+        .header("content-type", "application/octet-stream")
+        .body(Body::from(vec![b'a'; limit + 1]))
+        .unwrap();
+
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]
@@ -371,6 +396,7 @@ async fn test_empty_mesh_config_normal_routing_works() {
             peer_ref: None,
             connection: None,
             authentication: None,
+            max_body_size: None,
         },
     );
 

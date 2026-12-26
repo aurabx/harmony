@@ -41,6 +41,7 @@ fn test_endpoint_peer_reference_resolution() {
         peer_ref: Some("peer1".to_string()),
         connection: None,
         authentication: None,
+        max_body_size: None,
     };
     config.endpoints.insert("endpoint1".to_string(), endpoint);
 

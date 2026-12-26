@@ -1,9 +1,12 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use harmony::config::config::{Config, ConfigError};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
+
+mod retrieve_folder;
+use retrieve_folder::retrieve_folder;
 
 fn load_config_from_str(toml: &str) -> Result<Config, ConfigError> {
     let config: Config = toml::from_str(toml).expect("TOML parse error");
@@ -258,15 +261,11 @@ async fn dicom_get_writes_samples_to_tmp() {
     assert_eq!(json.get("success").and_then(|v| v.as_bool()), Some(true));
 
     // Verify folder info and that files exist in the folder
-    let folder_path = json
-        .get("folder_path")
-        .and_then(|v| v.as_str())
-        .expect("missing folder_path");
-    let out_dir = Path::new(folder_path);
+    let out_dir = retrieve_folder(&json);
     assert!(
         out_dir.exists(),
-        "folder_path does not exist: {}",
-        folder_path
+        "retrieve folder does not exist: {}",
+        out_dir.display()
     );
 
     let file_count = json
@@ -277,7 +276,7 @@ async fn dicom_get_writes_samples_to_tmp() {
 
     // Count .dcm files in the output directory and ensure we got at least as many as one series
     let mut saved_dcms = 0usize;
-    for e in std::fs::read_dir(out_dir).expect("read out dir").flatten() {
+    for e in std::fs::read_dir(&out_dir).expect("read out dir").flatten() {
         if e.path().extension().and_then(|s| s.to_str()) == Some("dcm") {
             saved_dcms += 1;
         }
@@ -285,7 +284,7 @@ async fn dicom_get_writes_samples_to_tmp() {
     assert!(
         saved_dcms >= 1,
         "expected at least 1 saved DICOM file in {}",
-        folder_path
+        out_dir.display()
     );
 
     let _ = qr_child.kill().await;

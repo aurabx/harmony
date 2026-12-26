@@ -41,13 +41,19 @@ pub struct ContentMetadata {
 ///
 /// Only code in this crate can create one, and serde never reads or writes
 /// it. So a client cannot point a backend at a file on this host. Backends
-/// read the instance from here instead of from a path in the request body.
+/// read the instance from [`RequestInProcess`] instead of from a path in the
+/// request body.
 #[derive(Debug, Clone)]
 pub struct LocalInstanceFile {
     path: PathBuf,
 }
 
 impl LocalInstanceFile {
+    /// Only the DIMSE adapter calls this, for a file it has just written.
+    /// Never build one from a path that came from a request, a response or a
+    /// config value supplied at runtime. Middleware receives one and may
+    /// read it. The executor gives the backend its own copy, but a
+    /// middleware that set one would still mislead the middleware after it.
     pub(crate) fn new(path: PathBuf) -> Self {
         Self { path }
     }
@@ -80,11 +86,152 @@ pub struct RequestEnvelope<T> {
     /// Only populated when transform middleware is used to preserve original state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normalized_snapshot: Option<serde_json::Value>,
-    /// The local copy of the request's DICOM instance, if the endpoint made
-    /// one. The executor hides it from middleware.
+    /// Values that only code in this process sets. See [`RequestInProcess`].
     #[serde(skip)]
-    pub local_instance: Option<LocalInstanceFile>,
+    pub in_process: RequestInProcess,
 }
+
+/// Request values that only code in this process can set.
+///
+/// Serde never reads or writes this, and each value in it has a crate-only
+/// constructor. So no request body, header or transform can fill it. Code
+/// that needs a host path or another in-process fact reads it from here,
+/// never from `normalized_data` or `original_data`.
+///
+/// Add a new value of this kind here rather than as a new envelope field.
+/// The executor then carries it across the middleware chain with no extra
+/// code.
+#[derive(Debug, Clone, Default)]
+pub struct RequestInProcess {
+    /// The local copy of the request's DICOM instance, if the endpoint made
+    /// one. Middleware can read it. The executor gives the backend its own
+    /// copy, so middleware cannot replace it.
+    pub local_instance: Option<LocalInstanceFile>,
+    /// The local folder of a whole C-STORE study, if the DIMSE adapter
+    /// collected one for a `store_unit = "study"` endpoint. Only the study
+    /// run of the DIMSE adapter sets it.
+    pub local_study: Option<LocalStudyFolder>,
+}
+
+/// A study the DIMSE adapter collected from C-STORE instances, ready for one
+/// pipeline run. The adapter makes one for each claimed study of a
+/// `store_unit = "study"` endpoint.
+///
+/// Only code in this crate can create one, and serde never reads or writes
+/// it (ADR 0001). So no request body can point middleware at a folder on
+/// this host. The paths sit inside the adapter's claim folder for the study.
+#[derive(Clone)]
+pub struct LocalStudyFolder {
+    instances: PathBuf,
+    package: PathBuf,
+    /// The claim's run lock. Every copy holds it, so the lock lasts until
+    /// the last copy drops: middleware that packages the study on a blocking
+    /// thread keeps the claim locked even after a shutdown dropped the run.
+    hold: Option<ClaimHold>,
+}
+
+/// A lock that a copy of a `LocalStudyFolder` keeps alive.
+pub(crate) type ClaimHold = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+impl std::fmt::Debug for LocalStudyFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalStudyFolder")
+            .field("instances", &self.instances)
+            .field("package", &self.package)
+            .field("holds_lock", &self.hold.is_some())
+            .finish()
+    }
+}
+
+/// Two folders are equal when they name the same paths. The lock is not
+/// part of the value.
+impl PartialEq for LocalStudyFolder {
+    fn eq(&self, other: &Self) -> bool {
+        self.instances == other.instances && self.package == other.package
+    }
+}
+
+impl Eq for LocalStudyFolder {}
+
+impl LocalStudyFolder {
+    /// Only the DIMSE adapter's study collector calls this, for a claim
+    /// folder it owns. Never build one from a path that came from a request,
+    /// a response or a config value supplied at runtime.
+    pub(crate) fn new(instances: PathBuf, package: PathBuf) -> Self {
+        Self {
+            instances,
+            package,
+            hold: None,
+        }
+    }
+
+    /// Keep `lock` alive for as long as any copy of this folder exists.
+    pub(crate) fn holding(mut self, lock: ClaimHold) -> Self {
+        self.hold = Some(lock);
+        self
+    }
+
+    /// The folder that holds the study's Part 10 instances.
+    pub fn instances_dir(&self) -> &Path {
+        &self.instances
+    }
+
+    /// A folder inside the claim where middleware may build a package for
+    /// the study. It survives a failed run, so a retry can reuse the package.
+    pub fn package_dir(&self) -> &Path {
+        &self.package
+    }
+
+    fn package_record_path(&self) -> PathBuf {
+        self.package.join(STUDY_PACKAGE_FILE)
+    }
+
+    /// The package record that middleware saved in the package folder, if
+    /// any.
+    pub(crate) fn read_package(&self) -> Result<Option<StudyPackage>, String> {
+        match std::fs::read(self.package_record_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("decode the package record: {}", e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read the package record: {}", e)),
+        }
+    }
+
+    /// Save `package` as the package record, with a rename, so a crash never
+    /// leaves half a record.
+    pub(crate) fn write_package(&self, package: &StudyPackage) -> Result<(), String> {
+        let json =
+            serde_json::to_vec(package).map_err(|e| format!("encode the package record: {}", e))?;
+        let path = self.package_record_path();
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, json).map_err(|e| format!("write the package record: {}", e))?;
+        std::fs::rename(&temp, &path).map_err(|e| format!("save the package record: {}", e))
+    }
+
+    /// The ZIP of the study's finished package: built, stored and indexed.
+    /// `jmix_backend` streams this file as the body of a study's Store.
+    /// `None` until a middleware has finished the package.
+    pub fn package_zip(&self) -> Option<PathBuf> {
+        let package = self.read_package().ok()??;
+        let zip = package.zip?;
+        (package.indexed && zip.is_file()).then_some(zip)
+    }
+}
+
+/// The record of a study's package, kept in `LocalStudyFolder::package_dir`.
+/// A failed run keeps the claim, so a retry reads this and reuses the
+/// package instead of building it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StudyPackage {
+    pub(crate) jmix_id: String,
+    pub(crate) study_uid: String,
+    /// Where the ZIP is once the package is in the store.
+    pub(crate) zip: Option<PathBuf>,
+    pub(crate) indexed: bool,
+}
+
+const STUDY_PACKAGE_FILE: &str = "package.json";
 
 /// Details about the backend target that the request will be sent to.
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -241,6 +388,43 @@ pub struct ResponseEnvelope<T> {
     /// Snapshot of normalized_data before any transform middleware is applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normalized_snapshot: Option<serde_json::Value>,
+    /// Values that only code in this process sets. See [`ResponseInProcess`].
+    #[serde(skip)]
+    pub in_process: ResponseInProcess,
+}
+
+/// Response values that only code in this process can set.
+///
+/// Serde never reads or writes this, and each value in it has a crate-only
+/// constructor. So a backend response body cannot fill it. Add a new value
+/// of this kind here rather than as a new envelope field.
+#[derive(Debug, Clone, Default)]
+pub struct ResponseInProcess {
+    /// The local folder a DIMSE C-GET or C-MOVE wrote its instances to, if
+    /// the backend made one.
+    pub retrieved_folder: Option<RetrievedFolder>,
+}
+
+/// A local folder that holds the instances a DIMSE C-GET or C-MOVE retrieved.
+/// The `dicom_scu` backend makes one for each retrieve.
+///
+/// Only code in this crate can create one, and serde never reads or writes
+/// it. So a backend response body cannot point middleware or adapters at a
+/// folder on this host. Code that reads retrieved instances reads the folder
+/// from here, never from a `folder_path` in the response body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrievedFolder {
+    path: PathBuf,
+}
+
+impl RetrievedFolder {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 impl<T> RequestEnvelope<T>
@@ -261,7 +445,7 @@ where
             original_data,
             normalized_data,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: RequestInProcess::default(),
         }
     }
 
@@ -560,7 +744,7 @@ where
             original_data,
             normalized_data,
             normalized_snapshot: self.normalized_snapshot,
-            local_instance: None,
+            in_process: RequestInProcess::default(),
         })
     }
 }
@@ -601,6 +785,7 @@ impl<T> ResponseEnvelope<T> {
             original_data,
             normalized_data: None,
             normalized_snapshot: None,
+            in_process: ResponseInProcess::default(),
         }
     }
 
@@ -626,6 +811,7 @@ impl<T> ResponseEnvelope<T> {
             original_data,
             normalized_data: None,
             normalized_snapshot: None,
+            in_process: ResponseInProcess::default(),
         }
     }
 }
@@ -646,6 +832,7 @@ impl ResponseEnvelope<Vec<u8>> {
                     original_data: existing_normalized.clone(),
                     normalized_data: Some(existing_normalized),
                     normalized_snapshot: self.normalized_snapshot,
+                    in_process: self.in_process,
                 });
             }
             // Body is not empty - parse it and preserve normalized_data separately
@@ -677,6 +864,7 @@ impl ResponseEnvelope<Vec<u8>> {
                 original_data: binary_wrapper.clone(),
                 normalized_data: Some(binary_wrapper),
                 normalized_snapshot: self.normalized_snapshot,
+                in_process: self.in_process,
             });
         }
 
@@ -696,6 +884,7 @@ impl ResponseEnvelope<Vec<u8>> {
                 original_data: original_json,
                 normalized_data: self.normalized_data,
                 normalized_snapshot: self.normalized_snapshot,
+                in_process: self.in_process,
             });
         }
 
@@ -727,6 +916,7 @@ impl ResponseEnvelope<Vec<u8>> {
             original_data: original_json,
             normalized_data: final_normalized,
             normalized_snapshot: self.normalized_snapshot,
+            in_process: self.in_process,
         })
     }
 }
@@ -745,6 +935,7 @@ impl ResponseEnvelope<serde_json::Value> {
                         original_data: bytes,
                         normalized_data: self.normalized_data,
                         normalized_snapshot: self.normalized_snapshot,
+                        in_process: self.in_process,
                     });
                 }
             }
@@ -761,6 +952,7 @@ impl ResponseEnvelope<serde_json::Value> {
                     original_data: bytes,
                     normalized_data: self.normalized_data,
                     normalized_snapshot: self.normalized_snapshot,
+                    in_process: self.in_process,
                 });
             }
         }
@@ -801,6 +993,7 @@ impl ResponseEnvelope<serde_json::Value> {
             original_data: body_bytes,
             normalized_data: self.normalized_data,
             normalized_snapshot: self.normalized_snapshot,
+            in_process: self.in_process,
         })
     }
 }
@@ -1057,6 +1250,9 @@ mod tests {
             "..",
             "/.\t./admin",
             "/a/.. ",
+            "/..%2fadmin",
+            "/..;/admin",
+            "/%252e%252e/admin",
         ] {
             assert!(target_with_uri(uri).full_url().is_err(), "{}", uri);
         }

@@ -106,6 +106,11 @@ pub struct DatasetMetadata {
 
     /// Size of the dataset in bytes
     pub size_bytes: Option<u64>,
+
+    /// The calling AE title of the association that sent this dataset, for
+    /// a dataset an SCP received.
+    #[serde(default)]
+    pub calling_ae_title: Option<String>,
 }
 
 /// DIMSE command types
@@ -457,6 +462,7 @@ impl DatasetMetadata {
             patient_id: None,
             timestamp: chrono::Utc::now(),
             size_bytes: None,
+            calling_ae_title: None,
         }
     }
 }

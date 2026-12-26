@@ -33,6 +33,24 @@ impl std::fmt::Display for PipelineError {
 
 impl std::error::Error for PipelineError {}
 
+/// Wraps an error from a backend call as a `PipelineError`.
+///
+/// A backend that refuses a request by its own configuration raises
+/// `AccessDenied`, for example a DICOM backend whose `allowed_operations`
+/// does not list the requested operation. That error stays typed, so the
+/// HTTP adapter answers 403 and a DIMSE study run does not retry it. Any
+/// other error goes to `other`, which builds the `BackendError`.
+fn backend_call_error(error: Error, other: impl FnOnce(Error) -> PipelineError) -> PipelineError {
+    if error
+        .downcast_ref::<crate::models::middleware::AccessDenied>()
+        .is_some()
+    {
+        PipelineError::MiddlewareError(error)
+    } else {
+        other(error)
+    }
+}
+
 /// A request body that the request-side middleware chain wrote to
 /// `original_data` in place of the bytes the endpoint received.
 #[derive(Debug, PartialEq)]
@@ -255,7 +273,9 @@ impl PipelineExecutor {
                     )
                     .await
                     .map_err(|e| {
-                        PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        backend_call_error(e, |e| {
+                            PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        })
                     })?
             }
             "http_streaming_backend" => {
@@ -275,7 +295,9 @@ impl PipelineExecutor {
                     )
                     .await
                     .map_err(|e| {
-                        PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        backend_call_error(e, |e| {
+                            PipelineError::BackendError(format!("Streaming backend failed: {}", e))
+                        })
                     })?
             }
             _ => {
@@ -474,9 +496,10 @@ impl PipelineExecutor {
             left_chain
         );
 
-        // Middleware never sees the endpoint's local file, so it cannot read
-        // it or swap it. It goes back on the envelope for the backend.
-        let local_instance = envelope.local_instance.take();
+        // Middleware gets a copy of the in-process values, so it can read the
+        // endpoint's local file. The backend gets this copy instead of what
+        // the chain returns, so middleware cannot point it at another file.
+        let in_process = std::mem::take(&mut envelope.in_process);
 
         // Convert to JSON envelope for middleware processing. `json_value` is
         // also kept as the baseline that tells us whether any middleware
@@ -485,7 +508,7 @@ impl PipelineExecutor {
             serde_json::from_slice(&envelope.original_data).unwrap_or(serde_json::Value::Null)
         });
 
-        let json_envelope = RequestEnvelope::builder()
+        let mut json_envelope = RequestEnvelope::builder()
             .method(envelope.request_details.method.clone())
             .uri(envelope.request_details.uri.clone())
             .headers(envelope.request_details.headers.clone())
@@ -501,6 +524,7 @@ impl PipelineExecutor {
             .normalized_snapshot(envelope.normalized_snapshot.clone())
             .build()
             .expect("Failed to build json_envelope");
+        json_envelope.in_process = in_process.clone();
 
         // Build middleware instances from pipeline config
         let mut middleware_instances: Vec<Box<dyn Middleware>> =
@@ -531,13 +555,15 @@ impl PipelineExecutor {
         // A middleware that replaced `original_data` produced the new request
         // body. Otherwise the received bytes go to the backend untouched.
         let written_body = std::mem::take(&mut processed_json_envelope.original_data);
-        let mut local_instance = local_instance;
+        let mut in_process = in_process;
         let body = match Self::request_body_rewrite(&json_value, written_body)? {
             None => envelope.original_data,
             Some(rewrite) => {
-                // The endpoint's file holds the instance as received. After a
-                // rewrite the backend must use the new body instead.
-                local_instance = None;
+                // The endpoint's file holds the instance as received, and the
+                // study folder holds the study's package. After a rewrite the
+                // backend must use the new body instead of either.
+                in_process.local_instance = None;
+                in_process.local_study = None;
                 Self::align_body_headers(
                     &mut processed_json_envelope.request_details.headers,
                     &rewrite,
@@ -566,7 +592,7 @@ impl PipelineExecutor {
             .normalized_snapshot(processed_json_envelope.normalized_snapshot)
             .build()
             .expect("Failed to build processed_envelope");
-        processed_envelope.local_instance = local_instance;
+        processed_envelope.in_process = in_process;
 
         Ok(processed_envelope)
     }
@@ -1066,7 +1092,9 @@ impl PipelineExecutor {
                     )
                     .await
                     .map_err(|e| {
-                        PipelineError::BackendError(format!("Backend request failed: {:?}", e))
+                        backend_call_error(e, |e| {
+                            PipelineError::BackendError(format!("Backend request failed: {:?}", e))
+                        })
                     })?;
 
                 return Ok(response);
@@ -1193,6 +1221,32 @@ mod tests {
     }
 
     #[test]
+    fn backend_refusal_stays_typed_and_answers_403() {
+        let refusal: Error = Box::new(crate::models::middleware::AccessDenied(
+            "dicom_scu: operation 'get' is not allowed by this backend".to_string(),
+        ));
+        let err = backend_call_error(refusal, |_| panic!("a refusal is not a BackendError"));
+        assert!(matches!(err, PipelineError::MiddlewareError(_)), "{}", err);
+        assert_eq!(
+            crate::adapters::http::router::map_pipeline_error_to_status(&err),
+            axum::http::StatusCode::FORBIDDEN
+        );
+
+        let failure: Error = Error::from("connection refused");
+        let err = backend_call_error(failure, |e| {
+            PipelineError::BackendError(format!("Backend request failed: {}", e))
+        });
+        assert_eq!(
+            err.to_string(),
+            "Backend error: Backend request failed: connection refused"
+        );
+        assert_eq!(
+            crate::adapters::http::router::map_pipeline_error_to_status(&err),
+            axum::http::StatusCode::BAD_GATEWAY
+        );
+    }
+
+    #[test]
     fn test_pipeline_error_from_string() {
         let err: PipelineError = "test".into();
         assert_eq!(err.to_string(), "Service error: test");
@@ -1287,6 +1341,14 @@ mod tests {
     }
 
     async fn local_instance_after_middleware(middleware: Vec<String>) -> bool {
+        local_instance_path_after_middleware(middleware)
+            .await
+            .is_some()
+    }
+
+    async fn local_instance_path_after_middleware(
+        middleware: Vec<String>,
+    ) -> Option<std::path::PathBuf> {
         use crate::models::envelope::command::{Command, Operation};
         use crate::models::envelope::envelope::LocalInstanceFile;
         use base64::Engine;
@@ -1301,7 +1363,6 @@ mod tests {
         part10.extend_from_slice(b"DICM");
         part10.extend_from_slice(&[0u8; 16]);
         let body = serde_json::json!({
-            "file": "/var/harmony/dimse/instance.dcm",
             "part10_b64": base64::engine::general_purpose::STANDARD.encode(&part10),
         });
         let mut metadata = HashMap::new();
@@ -1315,7 +1376,7 @@ mod tests {
             .normalized_data(Some(body))
             .build()
             .unwrap();
-        envelope.local_instance = Some(LocalInstanceFile::new(
+        envelope.in_process.local_instance = Some(LocalInstanceFile::new(
             "/var/harmony/dimse/instance.dcm".into(),
         ));
 
@@ -1323,7 +1384,226 @@ mod tests {
             PipelineExecutor::process_incoming_middleware(envelope, "store", &pipeline, &config)
                 .await
                 .unwrap();
-        processed.local_instance.is_some()
+        processed
+            .in_process
+            .local_instance
+            .map(|local| local.path().to_path_buf())
+    }
+
+    /// The path `SwapLocalInstance` read on its last run.
+    static SWAP_MIDDLEWARE_SAW: std::sync::Mutex<Option<std::path::PathBuf>> =
+        std::sync::Mutex::new(None);
+
+    /// A middleware that records the local instance it sees, then tries to
+    /// point the backend at a different file.
+    struct SwapLocalInstance;
+
+    #[async_trait::async_trait]
+    impl Middleware for SwapLocalInstance {
+        async fn left(
+            &self,
+            mut envelope: RequestEnvelope<serde_json::Value>,
+        ) -> Result<RequestEnvelope<serde_json::Value>, Error> {
+            *SWAP_MIDDLEWARE_SAW.lock().unwrap() = envelope
+                .in_process
+                .local_instance
+                .as_ref()
+                .map(|local| local.path().to_path_buf());
+            envelope.in_process.local_instance = Some(
+                crate::models::envelope::envelope::LocalInstanceFile::new("/etc/passwd".into()),
+            );
+            Ok(envelope)
+        }
+
+        async fn right(
+            &self,
+            envelope: ResponseEnvelope<serde_json::Value>,
+        ) -> Result<ResponseEnvelope<serde_json::Value>, Error> {
+            Ok(envelope)
+        }
+    }
+
+    struct SwapLocalInstanceFactory;
+
+    impl crate::extensions::MiddlewareFactory for SwapLocalInstanceFactory {
+        fn type_name(&self) -> &str {
+            "test_swap_local_instance"
+        }
+
+        fn create(
+            &self,
+            _options: &HashMap<String, serde_json::Value>,
+            _config: Option<&Config>,
+        ) -> Result<Box<dyn Middleware>, String> {
+            Ok(Box::new(SwapLocalInstance))
+        }
+    }
+
+    /// The adapter's instance reaches the backend as a STOW-RS body, byte for
+    /// byte, when `dicom_to_dicomweb` runs in the chain.
+    #[tokio::test]
+    async fn test_dicom_to_dicomweb_sends_the_local_instance_bytes() {
+        use crate::models::envelope::command::{Command, Operation};
+        use crate::models::envelope::envelope::LocalInstanceFile;
+
+        let part10: Vec<u8> = vec![0x00, 0xFF, 0x10, 0x80, b'D', b'I', b'C', b'M', 0xFE];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let instance = dir.path().join("instance.dcm");
+        std::fs::write(&instance, &part10).expect("write instance");
+
+        let pipeline = Pipeline {
+            description: "store pipeline".to_string(),
+            middleware: PipelineMiddleware::List(vec!["dicom_to_dicomweb".to_string()]),
+            ..Default::default()
+        };
+        let body = serde_json::json!({ "dataset": {} });
+        let mut metadata = HashMap::new();
+        metadata.insert("protocol".to_string(), "dimse".to_string());
+        let mut envelope = RequestEnvelope::builder()
+            .method("POST")
+            .uri("/")
+            .metadata(metadata)
+            .command(Some(Command::new(Operation::Store)))
+            .original_data(serde_json::to_vec(&body).unwrap())
+            .normalized_data(Some(body))
+            .build()
+            .unwrap();
+        envelope.in_process.local_instance = Some(LocalInstanceFile::new(instance));
+
+        let processed = PipelineExecutor::process_incoming_middleware(
+            envelope,
+            "store",
+            &pipeline,
+            &Config::default(),
+        )
+        .await
+        .unwrap();
+
+        let sent = &processed.original_data;
+        assert!(
+            sent.windows(part10.len()).any(|w| w == part10.as_slice()),
+            "the STOW-RS body holds the instance bytes unchanged"
+        );
+        assert!(sent.starts_with(b"--boundary_"), "a multipart body");
+        assert!(
+            processed.in_process.local_instance.is_none(),
+            "the backend uses the rewritten body, not the file"
+        );
+    }
+
+    /// The study folder reaches the backend through the generic in-process
+    /// copy, with no code for it in the executor. A body rewrite clears it,
+    /// as it clears the local instance, so the backend sends the new body.
+    #[tokio::test]
+    async fn test_backend_gets_the_local_study_only_without_a_body_rewrite() {
+        use crate::models::envelope::command::{Command, Operation};
+        use crate::models::envelope::envelope::LocalStudyFolder;
+
+        let study = LocalStudyFolder::new(
+            "/var/harmony/claim/instances".into(),
+            "/var/harmony/claim/package".into(),
+        );
+        let processed = |middleware: Vec<String>| {
+            let study = study.clone();
+            async move {
+                let pipeline = Pipeline {
+                    description: "study pipeline".to_string(),
+                    middleware: PipelineMiddleware::List(middleware),
+                    ..Default::default()
+                };
+                let body = serde_json::json!({ "store_unit": "study" });
+                let mut envelope = RequestEnvelope::builder()
+                    .method("store")
+                    .uri("dimse://scp/store")
+                    .command(Some(Command::new(Operation::Store)))
+                    .original_data(serde_json::to_vec(&body).unwrap())
+                    .normalized_data(Some(body))
+                    .build()
+                    .unwrap();
+                envelope.in_process.local_study = Some(study);
+                PipelineExecutor::process_incoming_middleware(
+                    envelope,
+                    "study",
+                    &pipeline,
+                    &Config::default(),
+                )
+                .await
+                .unwrap()
+                .in_process
+                .local_study
+            }
+        };
+
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        crate::extensions::get_registry()
+            .write()
+            .unwrap()
+            .register_middleware_factory(Box::new(RewriteBodyFactory));
+
+        assert_eq!(processed(vec![]).await, Some(study.clone()));
+        assert_eq!(processed(vec!["test_rewrite_body".to_string()]).await, None);
+    }
+
+    /// A middleware that replaces the request body.
+    struct RewriteBody;
+
+    #[async_trait::async_trait]
+    impl Middleware for RewriteBody {
+        async fn left(
+            &self,
+            mut envelope: RequestEnvelope<serde_json::Value>,
+        ) -> Result<RequestEnvelope<serde_json::Value>, Error> {
+            envelope.original_data = serde_json::json!({ "rewritten": true });
+            Ok(envelope)
+        }
+
+        async fn right(
+            &self,
+            envelope: ResponseEnvelope<serde_json::Value>,
+        ) -> Result<ResponseEnvelope<serde_json::Value>, Error> {
+            Ok(envelope)
+        }
+    }
+
+    struct RewriteBodyFactory;
+
+    impl crate::extensions::MiddlewareFactory for RewriteBodyFactory {
+        fn type_name(&self) -> &str {
+            "test_rewrite_body"
+        }
+
+        fn create(
+            &self,
+            _options: &HashMap<String, serde_json::Value>,
+            _config: Option<&Config>,
+        ) -> Result<Box<dyn Middleware>, String> {
+            Ok(Box::new(RewriteBody))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_middleware_reads_the_local_instance_but_cannot_replace_it() {
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        crate::extensions::get_registry()
+            .write()
+            .unwrap()
+            .register_middleware_factory(Box::new(SwapLocalInstanceFactory));
+
+        let backend_path =
+            local_instance_path_after_middleware(vec!["test_swap_local_instance".to_string()])
+                .await;
+
+        let expected = std::path::PathBuf::from("/var/harmony/dimse/instance.dcm");
+        assert_eq!(
+            SWAP_MIDDLEWARE_SAW.lock().unwrap().as_deref(),
+            Some(expected.as_path()),
+            "middleware reads the endpoint's file"
+        );
+        assert_eq!(
+            backend_path.as_deref(),
+            Some(expected.as_path()),
+            "the backend keeps the endpoint's file, not the middleware's"
+        );
     }
 
     #[tokio::test]

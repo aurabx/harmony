@@ -2,7 +2,7 @@
 title: DICOM, Storage, and Echo Backends
 description: Configuration for the DICOM SCU, storage, and echo backends.
 status: active
-updated: 2026-10-24
+updated: 2026-12-10
 type: Configuration
 related:
   - configuration/backends.md
@@ -18,7 +18,8 @@ A DICOM DIMSE backend for connecting to remote DICOM PACS via C-ECHO/C-FIND/C-MO
 
 **Service behavior**:
 - Converts `RequestEnvelope` to DICOM DIMSE operations (SCU - outgoing requests)
-- Uses `resolve_operation()` to determine the DIMSE action: Query→C-FIND, Retrieve→C-GET/C-MOVE, Store→C-STORE, Ping→C-ECHO. Falls back to path-based detection if no Command is set. See [commands.md](../architecture/commands.md).
+- Uses `resolve_operation()` to determine the DIMSE action: Query→C-FIND, Retrieve→C-GET/C-MOVE, Store→C-STORE, Ping→C-ECHO. If no Command is set, it reads the `x-dimse-op` header, then the request path, then `dimse_retrieve_mode`. See [commands.md](../architecture/commands.md).
+- Runs only the operations that `allowed_operations` lists, when it is set. See [Limiting operations](#limiting-operations).
 - Communicates with remote DICOM nodes using AE titles
 - Converts DICOM responses back to `ResponseEnvelope`
 - Supports C-ECHO, C-FIND, C-MOVE, C-GET, C-STORE operations
@@ -45,6 +46,7 @@ use_tls = false
   - `"get"` (C-GET): Direct image retrieval, works without PACS-side AE configuration
   - `"move"` (C-MOVE): Requires PACS to know SCU's AE title and network address
 - `use_tls` (boolean, optional): Enable TLS encryption (default: false)
+- `allowed_operations` (array of strings, optional): The operations this backend runs. Values: `echo`, `find`, `get`, `move`, `store`. Default: all of them. See [Limiting operations](#limiting-operations).
 - `incoming_store_port` (integer, optional): Port for C-STORE SCP when using C-MOVE
 - `persistent_store_scp` (boolean, optional): Keep persistent C-STORE SCP listening
 
@@ -71,6 +73,42 @@ use_tls = false
 - `C-MOVE`: Request dataset transfer
 - `C-GET`: Retrieve datasets
 - `C-STORE`: Send one instance to the PACS per request
+
+**Limiting operations**:
+
+An HTTP client can choose the operation. It can send an `x-dimse-op` header or
+use a path such as `/find`. Without a limit, a route meant for C-STORE also
+runs C-FIND and C-GET against the PACS, and returns what they find.
+
+Set `allowed_operations` to the operations the route needs:
+
+```toml
+[backends.pacs_store_only.options]
+aet = "ORTHANC"
+host = "pacs.example.com"
+port = 4242
+allowed_operations = ["store"]
+```
+
+The backend checks the operation after it works it out, whatever chose it: the
+`Command`, the header, the path or `dimse_retrieve_mode`. It refuses any other
+operation before it contacts the PACS. An HTTP client gets 403 Forbidden. A
+`dicom_scp` endpoint in front of the backend answers the sending device with a
+refused status, and a study run does not retry it.
+
+The config fails to load, and a hot reload is rejected, when
+`allowed_operations` is not an array of strings, is empty, or names an unknown
+operation.
+
+Allowing `move` also lets the backend send the PACS a C-FIND, to find the
+study before it moves it. Without `persistent_store_scp`, a C-MOVE can fall
+back to a C-GET of the same study. Both stay inside the study the client asked
+to move. Use separate backends for routes that
+need different operations. Several backends can point at the same PACS.
+
+Set this on every DICOM backend that an untrusted client can reach. It limits
+what a client can ask for. It does not check who the client is. Use
+authentication middleware for that.
 
 **C-STORE request body**:
 
@@ -126,12 +164,20 @@ A DICOMweb STOW-RS request reaches this backend as one C-STORE per part. The
 The response is JSON. Read `success` to learn the result:
 
 ```json
-{"operation":"store","success":true,"remote_aet":"ORTHANC","host":"localhost","port":4242,"sop_class_uid":"1.2.840.10008.5.1.4.1.1.2","sop_instance_uid":"1.2.3"}
+{"operation":"store","success":true,"sop_class_uid":"1.2.840.10008.5.1.4.1.1.2","sop_instance_uid":"1.2.3"}
 ```
 
-A failed store has `"success": false` and an `error` string. A `dicom_scp`
-endpoint in front of this backend then answers the sending device with status
-`0xC000`.
+A failed store has `"success": false`. The `error` field holds the fixed
+message `C-STORE failed`. A C-ECHO works the same way: a failed echo has
+`"success": false` and `C-ECHO failed`. Any endpoint may send the response to
+its client, so it never names the PACS host, port or AE title. The backend
+writes the real error and the PACS details to the server log. A `dicom_scp`
+endpoint in front of this backend answers the sending device with status
+`0xC000` when a store fails.
+
+A part that Harmony could not read is the exception. Its `error` says what is
+wrong with the instance the client sent, such as `part is not a DICOM Part 10
+file`.
 
 See [DIMSE Integration](../integrations/dicom-dimse.md) for detailed DIMSE usage.
 
@@ -215,13 +261,13 @@ write_pattern = "{StudyInstanceUID}/{SeriesInstanceUID}/{SOPInstanceUID}.dcm"
 
 - The backend runs after the pipeline's middleware. The backend does not write a C-STORE that `policies` denies.
 - The endpoint also keeps a working copy of each instance under `[storage]/dimse` while the pipeline runs.
-- The backend must be the pipeline's first backend. Otherwise the endpoint does not hand it the instance, and every store fails.
-- The endpoint hands the backend its working copy of the instance inside the process. Middleware cannot see or change it, and a request cannot name it. The backend never reads the `file` path in the body.
+- Harmony runs only a pipeline's first backend, so this backend must be first.
+- The endpoint hands the backend its working copy of the instance inside the process. Middleware can read it but cannot change it, and a request cannot name it. The backend never reads a `file` path in the body.
 - The backend uploads the instance in 10 MiB parts, at most two in flight. One store holds about 30 MiB, whatever the instance size, so large instances such as tomosynthesis fit. It uploads to a temporary name next to the final path (`<name>.partial-<uuid>`), copies it to the final path, then deletes the temporary name.
 - If the request is cancelled mid-store, a `.partial-` object or an incomplete S3 multipart upload can be left behind. On S3, add a lifecycle rule that removes incomplete multipart uploads and old `.partial-` objects.
 - A middleware that replaces the request body, for example with a changed Part 10 file in `body_b64`, takes effect. The backend then writes the new body and holds it in memory, as over HTTP.
 - Over HTTP, the backend takes the Part 10 file as the request body, or as base64 in `part10_b64` of a JSON body. That path holds the whole instance in memory.
-- `StudyInstanceUID`, `SeriesInstanceUID`, `SOPInstanceUID` and `PatientID` come from the instance. A value that breaks the placeholder rules fails the store. The device then gets status `0xC000` and keeps its copy.
+- `StudyInstanceUID`, `SeriesInstanceUID`, `SOPInstanceUID` and `PatientID` come from the instance. A value that breaks the placeholder rules fails the store. The device then gets status `0x0110` (Processing failure) and keeps its copy.
 - A body with no Part 10 instance fails the write.
 - A resend of the same bytes counts as stored. Different bytes at an existing path fail the write, so a peer cannot replace an archived instance by reusing its UIDs.
 - On the local filesystem the final copy is atomic. On S3 it is a check followed by a copy, because Harmony does not configure S3 conditional copy. Two different instances with the same path that arrive at the same moment can both pass the check, and the second replaces the first.

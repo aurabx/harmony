@@ -2,7 +2,7 @@
 title: Pipeline Middleware Split Configuration
 description: How to configure pipeline middleware as a single list or as separate request and response lists.
 status: active
-updated: 2025-12-06
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -79,6 +79,8 @@ right = ["log", "transform", "encrypt"]
 ```
 
 When the request is processed, the left chain is empty (no middleware processing).
+
+Request-only middleware such as `jwt_auth`, `basic_auth`, `mesh_auth`, `path_filter` and `policies` cannot be right-only. See [Request-only middleware](middleware.md#request-only-middleware).
 
 ## Execution Order
 
@@ -163,6 +165,7 @@ right = ["verify_signature"]        # Verify response signature
 - Empty middleware lists (both left and right empty) are valid but logged as a warning
 - All middleware names must be defined in the configuration
 - Unknown middleware names cause immediate validation failure
+- A request-only middleware listed only in `right` fails validation. See [Request-only middleware](middleware.md#request-only-middleware)
 
 ## The "apply" Key Behavior
 

@@ -364,8 +364,8 @@ mod tests {
 
     #[test]
     fn test_validate_substituted_values_with_newline() {
-        env::set_var("BAD_VAR", "line1\nline2");
-        let input = "config = \"$BAD_VAR\"";
+        env::set_var("BAD_VAR_NEWLINE", "line1\nline2");
+        let input = "config = \"$BAD_VAR_NEWLINE\"";
         let (_result, audit) = substitute_env_vars(input);
         let warnings = validate_substituted_values(&audit);
         assert!(!warnings.warnings.is_empty());
@@ -374,8 +374,8 @@ mod tests {
 
     #[test]
     fn test_validate_substituted_values_with_unescaped_quote() {
-        env::set_var("BAD_VAR", "value\"with\"quotes");
-        let input = "config = \"$BAD_VAR\"";
+        env::set_var("BAD_VAR_QUOTE", "value\"with\"quotes");
+        let input = "config = \"$BAD_VAR_QUOTE\"";
         let (_result, audit) = substitute_env_vars(input);
         let warnings = validate_substituted_values(&audit);
         assert!(!warnings.warnings.is_empty());

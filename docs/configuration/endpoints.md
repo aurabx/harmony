@@ -2,7 +2,7 @@
 title: Endpoints
 description: Endpoint types (HTTP, FHIR, JMIX, DICOMweb, DIMSE) and their connection settings.
 status: active
-updated: 2026-10-25
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -24,6 +24,24 @@ The endpoint configuration specifies:
 - Which service type to use (e.g., `http`, `fhir`, `jmix`, `dicomweb`, `dicom`)
 - Service-specific options (e.g., `path_prefix` for HTTP endpoints, `local_aet` for DICOM)
 - How the service should construct request/response envelopes
+
+## Request Body Size Limit
+
+Every HTTP/1.1, HTTP/2 and HTTP/3 request body is read into memory before the pipeline runs. `proxy.content_limits.max_body_size` caps it, with a default of 10 MB (10,485,760 bytes). A request over the limit gets 413 Payload Too Large. Harmony rejects it on the declared `Content-Length` when there is one, and stops reading a chunked body as soon as it passes the limit.
+
+An endpoint can set its own `max_body_size` in bytes. It replaces the global value for that endpoint only. Use it on endpoints that take large uploads, such as DICOMweb STOW-RS or JMIX:
+
+```toml
+[endpoints.dicomweb_in]
+service = "dicomweb"
+max_body_size = 1073741824  # 1 GiB for this endpoint only
+[endpoints.dicomweb_in.options]
+path_prefix = "/dicomweb"
+```
+
+The value must be at least 1024. A smaller value, globally or on an endpoint, fails config load. Both values reload with zero downtime.
+
+Each buffered body costs several times its size in memory while the pipeline runs. Raise the limit only on the endpoints that need it.
 
 ## Connection Configuration
 
@@ -263,6 +281,13 @@ enable_get = true             # Enable C-GET (default: false)
 enable_store = true           # Enable C-STORE (default: false)
 storage_dir = "./tmp/dimse"  # Storage directory (optional)
 max_dataset_bytes = 4294967296  # Largest instance accepted, in bytes (default: 4 GiB)
+store_unit = "instance"       # "instance" or "study" (default: "instance")
+# With store_unit = "study" only:
+study_idle_ms = 3000          # Idle time that ends a study (default: 3000)
+study_max_attempts = 5        # Pipeline runs before a study moves to failed/ (default: 5)
+study_retry_base_ms = 1000    # Wait after the first failed run; doubles each time (default: 1000)
+study_max_instances = 10000   # Most instances one study may hold (default: 10000)
+study_max_age_ms = 3600000    # Claim a study this long after its first instance, even if busy (default: 3600000)
 ```
 
 `max_dataset_bytes` limits the data set of one DIMSE message. A C-STORE carries one instance per message, so it is a limit on the size of one instance. Harmony aborts the association when a peer sends more.
@@ -312,20 +337,51 @@ When `enable_store` is set to `true`, Harmony accepts incoming DICOM objects (C-
     "priority": "MEDIUM",
     "direction": "REQUEST"
   },
-  "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } },
-  "file": "/path/to/storage/dimse/unique-id.dcm"
+  "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } }
 }
 ```
 
-`dataset` is the instance as DICOM JSON. `file` is the path of the stored
-Part 10 file on this host.
+`dataset` is the instance as DICOM JSON. The body holds no path on this host.
+The endpoint passes its stored copy of the Part 10 file to middleware and
+backends inside the process, so a request can never name a file. See
+[Envelope Types](../architecture/envelope-types.md#in-process-values).
 
 Two more keys are present when the pipeline's backend is `dicom_scu` (also
 under its legacy name `dicom`) or `dicom_scu_streaming`, or when it is `http_streaming_backend` behind the
 `dicom_to_http` middleware: `part10_b64`, the Part 10 file in base64, and
 `transfer_syntax_uid`. The two DICOM backends send the instance from
-`part10_b64` to the PACS. They never open the path in `file`. See
+`part10_b64` to the PACS. See
 [DICOM, Storage, and Echo Backends](backends-dicom-storage.md#dicom-scu-service-class-user) and
 [DICOM Streaming Services](../architecture/dicom-streaming-services.md#c-store-requests).
 
 This allows you to use middleware to process the file (e.g., extract metadata, forward to another system, or trigger a notification) after it has been safely stored.
+
+### Study collection (`store_unit = "study"`)
+
+With `store_unit = "study"`, the pipeline runs once for each study, not once for each instance. Use it for middleware that needs the whole study, such as `dimse_to_jmix`. The design is in [ADR 0002](../adr/0002-dimse-study-collection.md).
+
+1. **Reception**: Each C-STORE writes its instance to `<storage>/dimse-studies/<pipeline>/staging/<key>/instances/<SOPInstanceUID>.dcm`. `<key>` is a hash of the StudyInstanceUID, the peer IP and the calling AE title. Two senders of the same study get separate studies, and no folder name holds the StudyInstanceUID. Harmony syncs the file and its folder to disk, then answers the C-STORE with success. The pipeline has not run yet.
+2. **Collection**: A resend of the same instance with the same bytes counts as stored. A different instance under the same SOP Instance UID fails the C-STORE. A new instance that would take a study past `study_max_instances` is refused with status 0xA700 (Out of Resources) and is not stored.
+3. **Pipeline Execution**: Harmony claims a study when no instance has arrived for `study_idle_ms` and no C-STORE for it is in progress. It also claims a study once its first instance is older than `study_max_age_ms`, even while instances still arrive. A later instance then starts a new study. Harmony moves the claimed study to `.claimed/<claim id>/` and runs the pipeline once, with a `Store` command. Middleware reads the study folder in the process (`local_study`, see [Envelope Types](../architecture/envelope-types.md#in-process-values)). The request body is `{"store_unit": "study", "instance_count": <n>}` and holds no path. Each claim is locked while it runs. A claim that stays locked for longer than ten idle times gets one WARN with its claim id.
+4. **Outcome**:
+   - A successful run removes the claim.
+   - A study run never deletes data. A denied or failed study is kept in `failed/` for an operator to handle. A refusal by the local `policies` middleware (`AccessDenied`, `RateLimitExceeded`, `MethodDenied` or `ContentTypeDenied`) moves the study straight to `failed/`, because a retry would only repeat the refusal. Any other failure, including any status the upstream returns, is retried first. A 401, 403 or 429 from the upstream is not a refusal: it fails the run like any other error.
+   - Any other failure keeps the claim and runs it again after `study_retry_base_ms`, then twice as long after each later failure, up to one hour. After `study_max_attempts` failed runs the study moves to `failed/<claim id>/` and Harmony logs an ERROR with the claim id, the failure kind and the status.
+   - A run stopped by shutdown does not count as an attempt. It runs again after a restart.
+
+Staged and claimed studies are on disk, so a restart resumes them. A staging folder that holds no instance is removed once it is idle. Harmony judges a staging folder empty only after it has moved it into `.claimed/`, so an instance that arrives meanwhile is kept as a claim. Harmony removes a folder by moving it into `done/` first, and clears `done/` at start. Logs name the claim id or staging key and the failure kind and status. They never show a UID or the receiver's error text.
+
+`study_idle_ms` must be longer than the longest transfer of a single instance. A C-STORE counts as in progress only once its data has fully arrived, so a slow instance that takes longer than the idle time can land after its study was claimed. It then starts a new study.
+
+Each uploaded package stays in `<storage>/jmix-store/`, where `jmix_builder` can serve it. Harmony does not remove old packages yet. Retention is a separate ticket.
+
+Rules:
+
+- `store_unit = "study"` needs `enable_store = true`.
+- A pipeline can have one study-mode endpoint. Two study pipelines whose names give the same folder name are rejected.
+- A study-mode endpoint must be the only endpoint on its listener (`bind_addr` and `port`) that enables C-STORE. Otherwise the config is rejected.
+- A port served by DCMTK `storescp` (`use_dcmtk_store`) cannot have a study-mode endpoint, because `storescp` runs no pipeline.
+- A study-mode pipeline cannot use a `storage` backend with `content = "dicom_part10"` or `dicom_to_dicomweb`. Both need a single C-STORE instance, which a study run does not have.
+- The `study_*` options are rejected unless `store_unit = "study"`.
+- The sender gets success before the study's pipeline runs, so a later failure cannot reach the sender. Watch `failed/` and the ERROR log.
+- IP rules apply when each association opens. Other policies, such as rate limits, apply once per study.

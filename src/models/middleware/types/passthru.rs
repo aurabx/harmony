@@ -93,7 +93,7 @@ mod tests {
             original_data,
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -118,7 +118,7 @@ mod tests {
             original_data,
             normalized_data: None,
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -143,7 +143,7 @@ mod tests {
             original_data,
             normalized_data: Some(normalized_data.clone()),
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.left(envelope).await.unwrap();
@@ -168,6 +168,7 @@ mod tests {
             original_data: json!({"original": "response"}),
             normalized_data: Some(normalized_data),
             normalized_snapshot: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.right(envelope).await.unwrap();
@@ -191,6 +192,7 @@ mod tests {
             original_data: json!({"original": "response"}),
             normalized_data: None,
             normalized_snapshot: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.right(envelope).await.unwrap();
@@ -213,6 +215,7 @@ mod tests {
             original_data: json!({"original": "response"}),
             normalized_data: Some(normalized_data.clone()),
             normalized_snapshot: None,
+            in_process: Default::default(),
         };
 
         let result = middleware.right(envelope).await.unwrap();
@@ -239,7 +242,7 @@ mod tests {
             original_data,
             normalized_data: Some(json!({})),
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let after_left = middleware.left(request_envelope).await.unwrap();
@@ -256,6 +259,7 @@ mod tests {
             original_data: json!({}),
             normalized_data: after_left.normalized_data.clone(),
             normalized_snapshot: None,
+            in_process: Default::default(),
         };
 
         let after_right = middleware.right(response_envelope).await.unwrap();
@@ -280,7 +284,7 @@ mod tests {
             original_data,
             normalized_data: Some(json!({})),
             normalized_snapshot: None,
-            local_instance: None,
+            in_process: Default::default(),
         };
 
         let result1 = middleware1.left(envelope.clone()).await.unwrap();

@@ -14,7 +14,7 @@ use crate::models::middleware::instance::MiddlewareInstance;
 use crate::models::middleware::middleware::{initialise_middleware_registry, MiddlewareConfig};
 use crate::models::network::config::NetworkConfig;
 use crate::models::peers::config::PeerConfig;
-use crate::models::pipelines::config::Pipeline;
+use crate::models::pipelines::config::{Pipeline, PipelineMiddleware};
 use crate::models::services::services::initialise_service_registry;
 use crate::models::services::services::ServiceConfig;
 use crate::models::targets::config::TargetConfig;
@@ -28,6 +28,20 @@ use std::path::Path;
 // use serde_json::json;
 
 static DEFAULT_OPTIONS: Lazy<HashMap<String, serde_json::Value>> = Lazy::new(HashMap::new);
+
+/// Canonical registry type names of middleware that enforces a check in
+/// `left()` and does nothing in `right()`. Aliases such as `jwt_auth`
+/// resolve to these names through the extension registry.
+///
+/// Add a type here when its `right()` is a pure passthrough and placing it
+/// only in the response chain would silently turn off a security control.
+const REQUEST_ONLY_MIDDLEWARE_TYPES: &[&str] = &[
+    "jwtauth",
+    "basic_auth",
+    "mesh_auth",
+    "path_filter",
+    "policies",
+];
 
 /// Policy definition at top level
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -165,6 +179,7 @@ impl Config {
                     peer_ref: None,
                     connection: None,
                     authentication: None,
+                    max_body_size: None,
                     options: Some({
                         let mut options = HashMap::new();
                         options.insert(
@@ -698,6 +713,7 @@ impl Config {
         self.validate_routes()?;
         self.validate_backends()?;
         self.validate_dimse_dcmtk_listeners()?;
+        self.validate_dimse_study_collection()?;
         self.validate_targets()?;
         self.validate_peers()?;
         self.validate_storage()?;
@@ -938,6 +954,143 @@ impl Config {
         Ok(())
     }
 
+    /// Check the C-STORE study collection settings (ADR 0002).
+    ///
+    /// - DCMTK `storescp` must not serve a port with a `store_unit = "study"`
+    ///   endpoint, because it runs no pipeline and collects nothing.
+    /// - A pipeline has at most one study-mode endpoint, because the
+    ///   collector folder is per pipeline.
+    /// - A pipeline that uses `dimse_to_jmix` needs a study-mode endpoint.
+    ///   The middleware packages a collected study, and no other request
+    ///   carries one.
+    fn validate_dimse_study_collection(&self) -> Result<(), ConfigError> {
+        use crate::adapters::dimse::study_collector::root_name;
+        use crate::adapters::dimse::{
+            all_listener_groups, dcmtk_study_conflict, study_store_route_conflict,
+        };
+        use crate::models::services::types::dicom_scp::{parse_store_unit, StoreUnit};
+
+        for group in &all_listener_groups(self) {
+            if let Some(reason) = dcmtk_study_conflict(self, group) {
+                let name = group
+                    .dcmtk_trigger()
+                    .map(|(trigger, _)| trigger.endpoint_name.clone())
+                    .unwrap_or_default();
+                return Err(ConfigError::InvalidEndpoint { name, reason });
+            }
+            if let Some(reason) = study_store_route_conflict(group) {
+                let name = group
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.store_unit_is_study())
+                    .map(|ep| ep.endpoint_name.clone())
+                    .unwrap_or_default();
+                return Err(ConfigError::InvalidEndpoint { name, reason });
+            }
+        }
+
+        // Study pipelines whose collector folders would be the same folder.
+        let mut roots: HashMap<String, &String> = HashMap::new();
+
+        let mut names: Vec<&String> = self.pipelines.keys().collect();
+        names.sort();
+        for name in names {
+            let pipeline = &self.pipelines[name];
+            let study_endpoints: Vec<&String> = pipeline
+                .endpoints
+                .iter()
+                .filter(|ep| {
+                    self.endpoints.get(*ep).is_some_and(|endpoint| {
+                        endpoint.service.eq_ignore_ascii_case("dicom_scp")
+                            && matches!(
+                                parse_store_unit(
+                                    endpoint.options.as_ref().unwrap_or(&DEFAULT_OPTIONS)
+                                ),
+                                Ok(StoreUnit::Study(_))
+                            )
+                    })
+                })
+                .collect();
+            if study_endpoints.len() > 1 {
+                return Err(ConfigError::InvalidPipeline {
+                    name: name.clone(),
+                    reason: format!(
+                        "endpoints {:?} both set store_unit = \"study\". A pipeline can collect studies \
+                         from one dicom_scp endpoint only",
+                        study_endpoints
+                    ),
+                });
+            }
+
+            let uses_middleware = |wanted: &str| {
+                pipeline
+                    .middleware
+                    .left_chain()
+                    .into_iter()
+                    .chain(pipeline.middleware.right_chain())
+                    .any(|mw| {
+                        let middleware_type = self
+                            .middleware
+                            .get(&mw)
+                            .map_or(mw.as_str(), |m| m.middleware_type.as_str());
+                        middleware_type.eq_ignore_ascii_case(wanted)
+                    })
+            };
+            let uses_dimse_to_jmix = uses_middleware("dimse_to_jmix");
+
+            if !study_endpoints.is_empty() {
+                let root = root_name(name).map_err(|e| ConfigError::InvalidPipeline {
+                    name: name.clone(),
+                    reason: format!("the study collection folder cannot be named: {}", e),
+                })?;
+                if let Some(other) = roots.insert(root.clone(), name) {
+                    return Err(ConfigError::InvalidPipeline {
+                        name: name.clone(),
+                        reason: format!(
+                            "pipelines '{}' and '{}' would share the study collection folder \
+                             dimse-studies/{}. Rename one of them",
+                            other, name, root
+                        ),
+                    });
+                }
+
+                // A study run carries the study folder, not one instance, so a
+                // consumer of the local instance would have nothing to read.
+                let part10_storage = pipeline.backends.iter().any(|b| {
+                    self.backends.get(b).is_some_and(|backend| {
+                        backend.service.eq_ignore_ascii_case("storage")
+                            && backend
+                                .options
+                                .as_ref()
+                                .and_then(|o| o.get("content"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|c| c.eq_ignore_ascii_case("dicom_part10"))
+                    })
+                });
+                if part10_storage || uses_middleware("dicom_to_dicomweb") {
+                    return Err(ConfigError::InvalidPipeline {
+                        name: name.clone(),
+                        reason: "a store_unit = \"study\" pipeline runs once per study, so it \
+                                 has no single C-STORE instance. A storage backend with \
+                                 content = \"dicom_part10\" and dicom_to_dicomweb need one. \
+                                 Use store_unit = \"instance\" for this pipeline"
+                            .to_string(),
+                    });
+                }
+            }
+            if uses_dimse_to_jmix && study_endpoints.is_empty() {
+                return Err(ConfigError::InvalidPipeline {
+                    name: name.clone(),
+                    reason: "middleware dimse_to_jmix packages a collected study, so the pipeline \
+                             needs a dicom_scp endpoint with store_unit = \"study\" and \
+                             enable_store = true. See docs/migrations/20261122-dimse-to-jmix-study-collection.md"
+                        .to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn validate_endpoints(&self) -> Result<(), ConfigError> {
         for (name, endpoint) in &self.endpoints {
             // Check if service type is allowed as endpoint
@@ -957,6 +1110,19 @@ impl Config {
                     });
                 }
                 _ => {}
+            }
+
+            if let Some(limit) = endpoint.max_body_size {
+                if limit < crate::config::proxy_config::MIN_MAX_BODY_SIZE {
+                    return Err(ConfigError::InvalidEndpoint {
+                        name: name.clone(),
+                        reason: format!(
+                            "max_body_size must be at least {} bytes, got {}",
+                            crate::config::proxy_config::MIN_MAX_BODY_SIZE,
+                            limit
+                        ),
+                    });
+                }
             }
 
             let service =
@@ -1014,6 +1180,11 @@ impl Config {
 
     fn validate_backends(&self) -> Result<(), ConfigError> {
         for (name, backend) in &self.backends {
+            // Checked before any skip below. A backend that fails `validate`
+            // only logs a WARN, which would leave a broken operation limit
+            // loaded and failing every request (AURA-2757).
+            Self::validate_allowed_operations(name, backend)?;
+
             // Skip validation for backends with unresolved targets
             if self.unresolved_backends.contains(name) {
                 tracing::debug!("Skipping validation for unresolved backend '{}'", name);
@@ -1057,6 +1228,31 @@ impl Config {
         Ok(())
     }
 
+    /// Rejects an invalid `allowed_operations` option on a DICOM backend.
+    ///
+    /// The option limits which DIMSE operations a client can run, so a
+    /// mistake in it fails the load instead of being skipped.
+    fn validate_allowed_operations(
+        name: &str,
+        backend: &crate::models::backends::backends::Backend,
+    ) -> Result<(), ConfigError> {
+        use crate::models::services::types::dicom::{
+            parse_allowed_operations, supported_operations,
+        };
+        let Some(supported) = supported_operations(&backend.service) else {
+            return Ok(());
+        };
+        let options = backend.options.as_ref().unwrap_or(&DEFAULT_OPTIONS);
+        match parse_allowed_operations(options, &backend.service, supported) {
+            Ok(_) => Ok(()),
+            Err(ConfigError::InvalidEndpoint { reason, .. }) => Err(ConfigError::InvalidBackend {
+                name: name.to_string(),
+                reason,
+            }),
+            Err(other) => Err(other),
+        }
+    }
+
     /// Rejects middleware instances that cannot be built from their options.
     ///
     /// Middleware are built per request, so without this check a bad instance
@@ -1096,7 +1292,82 @@ impl Config {
                 }
             })?;
         }
+        self.validate_request_only_middleware_placement()
+    }
+
+    /// Rejects split pipelines that list a request-only middleware only in
+    /// the `right` chain.
+    ///
+    /// Each type in [`REQUEST_ONLY_MIDDLEWARE_TYPES`] enforces something in
+    /// `left()` and does nothing in `right()`. Listed only in `right`, it
+    /// would load and then enforce nothing: no authentication, path filter,
+    /// policy or mesh token check.
+    fn validate_request_only_middleware_placement(&self) -> Result<(), ConfigError> {
+        // Sorted so the same bad config always reports the same pipeline.
+        let mut pipeline_names: Vec<&String> = self.pipelines.keys().collect();
+        pipeline_names.sort();
+
+        for pipeline_name in pipeline_names {
+            let PipelineMiddleware::Split { left, right } =
+                &self.pipelines[pipeline_name].middleware
+            else {
+                continue;
+            };
+            for name in right.iter().filter(|name| !left.contains(name)) {
+                let resolved = self.resolve_middleware_type(name).map_err(|reason| {
+                    ConfigError::InvalidPipeline {
+                        name: pipeline_name.clone(),
+                        reason,
+                    }
+                })?;
+                let Some(type_name) = resolved else {
+                    continue;
+                };
+                if REQUEST_ONLY_MIDDLEWARE_TYPES
+                    .iter()
+                    .any(|request_only| type_name.eq_ignore_ascii_case(request_only))
+                {
+                    return Err(ConfigError::InvalidPipeline {
+                        name: pipeline_name.clone(),
+                        reason: format!(
+                            "middleware '{}' (type '{}') works only on requests and is listed \
+                             only in the right (response) chain, where it has no effect. List \
+                             it in the left chain so it runs before the backend is called",
+                            name, type_name
+                        ),
+                    });
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Returns the canonical type of the middleware a pipeline name builds.
+    ///
+    /// A name resolves to its `[middleware.<name>]` block when one exists.
+    /// Otherwise it is built as a type, so a bare `path_filter` counts. The
+    /// type is looked up in the extension registry, as request handling does,
+    /// so case differences such as `Mesh_Auth` and aliases such as
+    /// `jwt_auth` resolve the same way here as at runtime. Returns `None`
+    /// when no middleware factory matches. Such a name is skipped here and
+    /// fails when request handling builds the pipeline. An extension
+    /// `AuthProvider`, which request handling falls back to, also returns
+    /// `None` and so is not checked.
+    fn resolve_middleware_type(&self, name: &str) -> Result<Option<String>, String> {
+        let type_name = self
+            .middleware
+            .get(name)
+            .map(|instance| instance.middleware_type.as_str())
+            .unwrap_or(name);
+
+        crate::extensions::registry::initialize_builtin_factories_sync();
+        let registry = crate::extensions::get_registry();
+        let reg = registry
+            .read()
+            .map_err(|e| format!("Failed to acquire read lock on registry: {}", e))?;
+        Ok(reg
+            .find_middleware_factory(type_name)
+            .map(|factory| factory.type_name().to_string()))
     }
 
     fn validate_targets(&self) -> Result<(), ConfigError> {
@@ -1575,5 +1846,254 @@ mod tests {
 
         // Has remote API but polling is disabled
         assert!(!config.is_cloud_enabled());
+    }
+
+    fn config_with_pipeline(middleware: PipelineMiddleware) -> Config {
+        let mut config = Config::default();
+        config.middleware.insert(
+            "mesh_in".to_string(),
+            MiddlewareInstance {
+                middleware_type: "mesh_auth".to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config.middleware.insert(
+            "logger".to_string(),
+            MiddlewareInstance {
+                middleware_type: "log_dump".to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config.pipelines.insert(
+            "api".to_string(),
+            Pipeline {
+                description: String::new(),
+                networks: vec![],
+                endpoints: vec![],
+                backends: vec![],
+                middleware,
+                mesh: crate::models::pipelines::config::PipelineMesh::default(),
+            },
+        );
+        config
+    }
+
+    fn split(left: &[&str], right: &[&str]) -> PipelineMiddleware {
+        PipelineMiddleware::Split {
+            left: left.iter().map(|s| s.to_string()).collect(),
+            right: right.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn assert_rejects_right_only(config: &Config, middleware_name: &str) {
+        match config.validate_request_only_middleware_placement() {
+            Err(ConfigError::InvalidPipeline { name, reason }) => {
+                assert_eq!(name, "api");
+                assert!(
+                    reason.contains(&format!("'{}'", middleware_name))
+                        && reason.contains("right (response) chain"),
+                    "unexpected reason: {}",
+                    reason
+                );
+            }
+            other => panic!("expected InvalidPipeline, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn mesh_auth_instance_only_in_right_chain_is_rejected() {
+        let config = config_with_pipeline(split(&["logger"], &["mesh_in"]));
+        assert_rejects_right_only(&config, "mesh_in");
+    }
+
+    #[test]
+    fn bare_mesh_auth_type_only_in_right_chain_is_rejected() {
+        let config = config_with_pipeline(split(&[], &["mesh_auth"]));
+        assert_rejects_right_only(&config, "mesh_auth");
+    }
+
+    #[test]
+    fn mixed_case_mesh_auth_instance_type_only_in_right_chain_is_rejected() {
+        // The registry looks types up case-insensitively, so "Mesh_Auth"
+        // builds a mesh_auth at runtime and must be caught here too.
+        let mut config = config_with_pipeline(split(&[], &["mesh_in"]));
+        config
+            .middleware
+            .get_mut("mesh_in")
+            .unwrap()
+            .middleware_type = "Mesh_Auth".to_string();
+        assert_rejects_right_only(&config, "mesh_in");
+    }
+
+    #[test]
+    fn mixed_case_bare_mesh_auth_only_in_right_chain_is_rejected() {
+        let config = config_with_pipeline(split(&[], &["MESH_AUTH"]));
+        assert_rejects_right_only(&config, "MESH_AUTH");
+    }
+
+    #[test]
+    fn mesh_auth_placement_reports_first_pipeline_by_name() {
+        let mut config = config_with_pipeline(split(&[], &["mesh_in"]));
+        let mut later = config.pipelines["api"].clone();
+        later.middleware = split(&[], &["mesh_in"]);
+        config.pipelines.insert("zz_later".to_string(), later);
+        // "api" sorts before "zz_later", so it is always the one reported.
+        for _ in 0..5 {
+            assert_rejects_right_only(&config, "mesh_in");
+        }
+    }
+
+    #[test]
+    fn mesh_auth_in_both_chains_is_accepted() {
+        let config = config_with_pipeline(split(&["mesh_in"], &["logger", "mesh_in"]));
+        config
+            .validate_request_only_middleware_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn mesh_auth_only_in_left_chain_is_accepted() {
+        let config = config_with_pipeline(split(&["mesh_in"], &["logger"]));
+        config
+            .validate_request_only_middleware_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn mesh_auth_in_list_format_is_accepted() {
+        let config = config_with_pipeline(PipelineMiddleware::List(vec!["mesh_in".to_string()]));
+        config
+            .validate_request_only_middleware_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn other_middleware_only_in_right_chain_is_accepted() {
+        let config = config_with_pipeline(split(&[], &["logger"]));
+        config
+            .validate_request_only_middleware_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn instance_named_mesh_auth_with_other_type_is_accepted_in_right_chain() {
+        // The name resolves to its block, so the block's type decides.
+        let mut config = config_with_pipeline(split(&[], &["mesh_auth"]));
+        config.middleware.insert(
+            "mesh_auth".to_string(),
+            MiddlewareInstance {
+                middleware_type: "log_dump".to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config
+            .validate_request_only_middleware_placement()
+            .expect("placement should be accepted");
+    }
+
+    fn with_instance(mut config: Config, name: &str, middleware_type: &str) -> Config {
+        config.middleware.insert(
+            name.to_string(),
+            MiddlewareInstance {
+                middleware_type: middleware_type.to_string(),
+                authentication: None,
+                options: HashMap::new(),
+            },
+        );
+        config
+    }
+
+    fn assert_rejects_right_only_with_type(
+        config: &Config,
+        middleware_name: &str,
+        type_name: &str,
+    ) {
+        assert_rejects_right_only(config, middleware_name);
+        let Err(ConfigError::InvalidPipeline { reason, .. }) =
+            config.validate_request_only_middleware_placement()
+        else {
+            unreachable!("assert_rejects_right_only checked the error variant");
+        };
+        assert!(
+            reason.contains(&format!("type '{}'", type_name)),
+            "reason should name type '{}': {}",
+            type_name,
+            reason
+        );
+    }
+
+    #[test]
+    fn request_only_instances_only_in_right_chain_are_rejected() {
+        // (instance type as written, canonical registry type in the error)
+        let cases = [
+            ("path_filter", "path_filter"),
+            ("policies", "policies"),
+            ("basic_auth", "basic_auth"),
+            ("jwt_auth", "jwtauth"),
+            ("jwtauth", "jwtauth"),
+            ("JWT_Auth", "jwtauth"),
+            ("mesh_auth", "mesh_auth"),
+        ];
+        for (written, canonical) in cases {
+            let config = with_instance(
+                config_with_pipeline(split(&["logger"], &["guard"])),
+                "guard",
+                written,
+            );
+            assert_rejects_right_only_with_type(&config, "guard", canonical);
+        }
+    }
+
+    // In a full load, these bare types fail their own option checks first
+    // (for example a missing `rules`), so this covers the placement check on
+    // its own. tests/request_only_middleware_placement.rs covers full loads.
+    #[test]
+    fn bare_request_only_types_only_in_right_chain_are_rejected() {
+        for (bare, canonical) in [
+            ("path_filter", "path_filter"),
+            ("policies", "policies"),
+            ("basic_auth", "basic_auth"),
+            ("jwt_auth", "jwtauth"),
+        ] {
+            let config = config_with_pipeline(split(&[], &[bare]));
+            assert_rejects_right_only_with_type(&config, bare, canonical);
+        }
+    }
+
+    #[test]
+    fn request_only_middleware_in_both_chains_is_accepted() {
+        let config = with_instance(
+            config_with_pipeline(split(&["guard"], &["logger", "guard"])),
+            "guard",
+            "path_filter",
+        );
+        config
+            .validate_request_only_middleware_placement()
+            .expect("placement should be accepted");
+    }
+
+    #[test]
+    fn response_capable_middleware_only_in_right_chain_is_accepted() {
+        for middleware_type in ["transform", "log_dump", "webhook", "dicom_to_dicomweb"] {
+            let config = with_instance(
+                config_with_pipeline(split(&[], &["resp"])),
+                "resp",
+                middleware_type,
+            );
+            config
+                .validate_request_only_middleware_placement()
+                .unwrap_or_else(|e| panic!("{} should be accepted: {:?}", middleware_type, e));
+        }
+    }
+
+    #[test]
+    fn unknown_middleware_type_only_in_right_chain_is_skipped() {
+        let config = config_with_pipeline(split(&[], &["no_such_type"]));
+        config
+            .validate_request_only_middleware_placement()
+            .expect("unknown types are skipped here and fail at request time");
     }
 }

@@ -335,8 +335,7 @@ async fn dicom_flatten_output_is_sent_to_http_backend() {
             "00100020": { "vr": "LO", "Value": ["PID156695"] },
             "00100010": { "vr": "PN", "Value": [{ "Alphabetic": "Doe^John" }] },
             "0020000D": { "vr": "UI", "Value": ["1.2.826.0.1.3680043.8.498.123"] }
-        },
-        "file": "/tmp/not-read-by-this-test.dcm"
+        }
     });
     let (envelope, ctx) = dimse_store_envelope(&config, &body).await;
 
@@ -351,7 +350,7 @@ async fn dicom_flatten_output_is_sent_to_http_backend() {
         json!("1.2.826.0.1.3680043.8.498.123")
     );
     // Non-dataset fields of the DIMSE body are kept.
-    assert_eq!(sent["file"], body["file"]);
+    assert_eq!(sent["command"], body["command"]);
     // A DIMSE request has no Content-Type of its own.
     assert_eq!(received.content_type.as_deref(), Some("application/json"));
 }
@@ -399,40 +398,32 @@ async fn passthru_only_pipeline_sends_json_body_byte_for_byte() {
     assert_eq!(received.body, raw);
 }
 
+/// A request body can name any file on this host. `dicom_to_dicomweb` reads
+/// the instance only from the DIMSE adapter's in-process copy, which code
+/// outside this crate cannot create. So nothing from the named file reaches
+/// the backend. The crate's unit tests cover the STOW-RS body built from a
+/// real adapter instance.
 #[tokio::test]
-async fn dicom_to_dicomweb_store_sends_stow_multipart_to_http_backend() {
+async fn dicom_to_dicomweb_store_never_sends_a_file_named_in_the_body() {
     let (port, recorded) = start_recording_backend().await;
     let blocks = "[middleware.to_dicomweb]\ntype = \"dicom_to_dicomweb\"\n";
     let config = pipeline_config(port, "dicom_scp", &["to_dicomweb"], blocks);
 
-    // Stand-in for the Part 10 file the DIMSE adapter stages on disk.
-    let part10: Vec<u8> = vec![0x00, 0xFF, 0x10, 0x80, b'D', b'I', b'C', b'M', 0xFE];
-    let staged = NamedTempFile::new().expect("create staged file");
-    std::fs::write(staged.path(), &part10).expect("write staged file");
+    let secret = NamedTempFile::new().expect("create secret file");
+    std::fs::write(secret.path(), b"HOST_SECRET_MARKER").expect("write secret file");
 
     let body = json!({
         "command": { "message_id": 1, "priority": "MEDIUM", "direction": "REQUEST" },
         "dataset": { "00100020": { "vr": "LO", "Value": ["PID1"] } },
-        "file": staged.path().to_string_lossy()
+        "file": secret.path().to_string_lossy()
     });
     let (envelope, ctx) = dimse_store_envelope(&config, &body).await;
 
     let (received, _) = run(&config, envelope, &ctx, &recorded).await;
 
-    assert_eq!(received.method, Method::POST);
-    assert_eq!(received.path, "/studies");
-    let content_type = received.content_type.expect("content-type sent");
-    let boundary = content_type
-        .split("boundary=")
-        .nth(1)
-        .expect("multipart boundary in content-type");
-    assert!(content_type.starts_with("multipart/related; type=\"application/dicom\""));
-
-    let mut expected =
-        format!("--{}\r\nContent-Type: application/dicom\r\n\r\n", boundary).into_bytes();
-    expected.extend_from_slice(&part10);
-    expected.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
-    assert_eq!(received.body, expected);
+    assert_ne!(received.path, "/studies", "no STOW-RS request is built");
+    let sent = String::from_utf8_lossy(&received.body);
+    assert!(!sent.contains("HOST_SECRET_MARKER"), "{sent}");
 }
 
 #[tokio::test]

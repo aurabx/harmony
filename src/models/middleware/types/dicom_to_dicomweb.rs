@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use tracing::{debug, warn};
 
 /// DICOM status codes for response mapping
@@ -32,10 +32,9 @@ impl DicomToDicomwebMiddleware {
         Self
     }
 
-    /// Build multipart body for STOW-RS
-    fn build_stow_multipart(file_path: &str) -> Result<(String, Vec<u8>), Error> {
-        let path = PathBuf::from(file_path);
-        let bytes = std::fs::read(&path)
+    /// Build multipart body for STOW-RS from the Part 10 file at `path`.
+    fn build_stow_multipart(path: &Path) -> Result<(String, Vec<u8>), Error> {
+        let bytes = std::fs::read(path)
             .map_err(|e| Error::from(format!("Failed to read DICOM file: {}", e)))?;
 
         let boundary = format!("boundary_{}", uuid::Uuid::new_v4());
@@ -191,12 +190,20 @@ impl DicomToDicomwebMiddleware {
         Ok(())
     }
 
-    /// Transform C-STORE request from DIMSE to STOW-RS POST
+    /// Turn a DIMSE C-STORE into a STOW-RS POST.
+    ///
+    /// The instance comes from `RequestInProcess::local_instance`, which only
+    /// the DIMSE adapter sets. A `file` path in the body is never read. A
+    /// Store with no local instance did not come from the DIMSE adapter, so
+    /// it passes through unchanged.
+    ///
+    /// The instance is sent as the adapter received it. A middleware earlier
+    /// in the chain that changes `dataset` does not change what is sent.
     fn transform_cstore_request(&self, envelope: &mut RequestEnvelope<Value>) -> Result<(), Error> {
         let nd = envelope.normalized_data.clone().unwrap_or(Value::Null);
 
-        if let Some(file_path) = nd.get("file").and_then(|s| s.as_str()) {
-            let (boundary, body) = Self::build_stow_multipart(file_path)?;
+        if let Some(local) = envelope.in_process.local_instance.clone() {
+            let (boundary, body) = Self::build_stow_multipart(local.path())?;
 
             envelope.request_details.method = "POST".to_string();
             envelope.request_details.uri = "/studies".to_string();
@@ -230,6 +237,8 @@ impl DicomToDicomwebMiddleware {
                 });
             }
             envelope.normalized_data = Some(new_nd);
+        } else {
+            debug!("dicom_to_dicomweb: Store has no DIMSE adapter instance; passing through");
         }
 
         Ok(())
@@ -878,5 +887,64 @@ mod tests {
     async fn cfind_maps_a_404_to_no_matches() {
         let envelope = qido_response_after_right(404, "text/html", b"<h1>Not found</h1>").await;
         assert_eq!(metadata(&envelope, "dicom_status"), Some("0x0000"));
+    }
+
+    fn cstore_request(body: Value) -> RequestEnvelope<Value> {
+        crate::models::envelope::envelope::RequestEnvelopeBuilder::new()
+            .method("POST")
+            .uri("dimse://scp/store")
+            .command(Some(Command::new(Operation::Store)))
+            .original_data(body.clone())
+            .normalized_data(Some(body))
+            .build()
+            .expect("build envelope")
+    }
+
+    fn sent_body(envelope: &RequestEnvelope<Value>) -> Vec<u8> {
+        let b64 = envelope.original_data["body_b64"]
+            .as_str()
+            .expect("a STOW-RS body");
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64")
+    }
+
+    #[tokio::test]
+    async fn cstore_sends_the_local_instance_as_stow_rs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let instance = dir.path().join("instance.dcm");
+        std::fs::write(&instance, b"LOCAL_INSTANCE_BYTES").expect("write instance");
+        let mut envelope = cstore_request(serde_json::json!({ "dataset": {} }));
+        envelope.in_process.local_instance = Some(
+            crate::models::envelope::envelope::LocalInstanceFile::new(instance),
+        );
+
+        let out = DicomToDicomwebMiddleware::new()
+            .left(envelope)
+            .await
+            .expect("middleware left");
+
+        assert_eq!(out.request_details.uri, "/studies");
+        let sent = String::from_utf8_lossy(&sent_body(&out)).to_string();
+        assert!(sent.contains("LOCAL_INSTANCE_BYTES"), "{sent}");
+    }
+
+    /// A request from an HTTP endpoint can carry a `Store` command and any
+    /// JSON body. A `file` path in that body must never be read.
+    #[tokio::test]
+    async fn cstore_never_reads_a_file_named_in_the_body() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"HOST_SECRET_MARKER").expect("write secret");
+        let body = serde_json::json!({ "file": secret.to_string_lossy() });
+
+        let out = DicomToDicomwebMiddleware::new()
+            .left(cstore_request(body.clone()))
+            .await
+            .expect("middleware left");
+
+        assert_eq!(out.original_data, body, "the request passes through");
+        assert_eq!(out.normalized_data, Some(body));
+        assert!(out.original_data.get("body_b64").is_none());
     }
 }

@@ -2,7 +2,7 @@
 title: Management API Endpoints
 description: Request and response reference for every management API endpoint.
 status: active
-updated: 2026-10-24
+updated: 2026-12-10
 type: API
 related:
   - api/management-api.md
@@ -219,6 +219,16 @@ curl -X POST http://localhost:9090/admin/authorize \
 }
 ```
 
+**403 Forbidden** - Runbeam Cloud integration disabled:
+```json
+{
+  "error": "Forbidden",
+  "message": "Runbeam Cloud integration is disabled. Configure [provider.runbeam] with an api URL and a non-zero poll_interval_secs to use this endpoint."
+}
+```
+
+The message names the configured `proxy.primary_provider`. Cloud integration is on when that provider has an `api` URL and a non-zero `poll_interval_secs`, or when the deprecated `[runbeam] enabled = true` is set. This is the same check Harmony uses at startup to decide whether to poll.
+
 **403 Forbidden** - User not authorized for this gateway:
 ```json
 {
@@ -367,9 +377,11 @@ curl -X POST http://localhost:9090/admin/update
 ```json
 {
   "error": "Forbidden",
-  "message": "Runbeam Cloud integration is disabled. Set runbeam.enabled=true in configuration."
+  "message": "Runbeam Cloud integration is disabled. Configure [provider.runbeam] with an api URL and a non-zero poll_interval_secs to use this endpoint."
 }
 ```
+
+The message names the configured `proxy.primary_provider`. Cloud integration is on when that provider has an `api` URL and a non-zero `poll_interval_secs`, or when the deprecated `[runbeam] enabled = true` is set. This is the same check Harmony uses at startup to decide whether to poll.
 
 **400 Bad Request** - Configuration validation failed:
 ```json

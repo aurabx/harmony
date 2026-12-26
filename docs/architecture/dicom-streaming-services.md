@@ -2,7 +2,7 @@
 title: DICOM Streaming Services
 description: The endpoint and backend services that take part in DICOM streaming.
 status: active
-updated: 2026-10-24
+updated: 2026-12-10
 type: Architecture
 related:
   - architecture/dicom-streaming.md
@@ -30,8 +30,8 @@ aet = "REMOTE_PACS"              # Remote AE Title
 host = "pacs.example.com"        # PACS hostname
 port = 4242                       # PACS port
 local_aet = "HARMONY_SCU"        # Local AE Title
-dimse_retrieve_mode = "get"      # "get" (C-GET) or "find" (C-FIND)
 use_tls = false                   # Enable TLS (default: false)
+allowed_operations = ["get"]     # Operations this backend runs (default: get, find, store)
 ```
 
 **Operations:**
@@ -43,6 +43,19 @@ use_tls = false                   # Enable TLS (default: false)
 - **C-FIND**: Queries only (metadata). Instances yielded as query results.
 - **C-STORE**: Sends one instance to the PACS per request. See
   [C-STORE requests](#c-store-requests).
+
+##### Limiting operations
+
+The backend takes the operation from the `Command`. Without one, it reads the
+`x-dimse-op` header, and defaults to C-GET. Any HTTP client can send that
+header, so a route meant for C-STORE would also run C-GET and C-FIND.
+
+`allowed_operations` lists the operations the backend runs: `get`, `find` and
+`store`. When it is unset, all three run. The backend refuses any other
+operation before it contacts the PACS. An HTTP client gets 403 Forbidden. The
+config fails to load when the list is empty or names another operation. See
+[Limiting operations](../configuration/backends-dicom-storage.md#limiting-operations)
+for `dicom_scu`, which works the same way.
 
 ##### C-STORE requests
 
@@ -91,21 +104,21 @@ NDJSON line under HTTP 200. The HTTP status is 200 whether or not the PACS
 took the instance. Read `success` to learn the result.
 
 ```json
-{"operation":"store","success":false,"remote_aet":"PACS","host":"pacs.example.com","port":4242,"sop_instance_uid":"1.2.3","error":"C-STORE to PACS@pacs.example.com:4242 failed: could not connect to server","_stream_sequence":1}
+{"operation":"store","success":false,"sop_instance_uid":"1.2.3","error":"C-STORE failed","_stream_sequence":1}
 ```
 
 | Key | Value |
 |-----|-------|
 | `success` | `true` when the PACS accepted the instance, otherwise `false` |
-| `error` | The reason, present only when `success` is `false` |
-| `remote_aet`, `host`, `port` | The PACS the backend sent to |
+| `error` | The fixed message `C-STORE failed`, present only when `success` is `false` |
 | `sop_class_uid`, `sop_instance_uid` | Taken from the file, when known |
 
 A `dicom_scp` endpoint that bridged the C-STORE reads this line. When
 `success` is `false`, it answers the sending device with status `0xC000`, so
-the device keeps the instance and can send it again. The `error` text goes to
-the Harmony log. A response-side transform on either Harmony must keep the
-`success` key, or a failed store is reported as stored.
+the device keeps the instance and can send it again. The line never names the
+PACS. The receiving Harmony logs the PACS details and the real error. A
+response-side transform on either Harmony must keep the `success` key, or a
+failed store is reported as stored.
 
 **Transfer syntaxes:** the `transfer_syntaxes` option lists the transfer
 syntaxes proposed for the storage presentation contexts of the C-GET, most

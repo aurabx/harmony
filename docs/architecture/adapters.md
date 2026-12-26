@@ -2,7 +2,7 @@
 title: Protocol Adapters
 description: The ProtocolAdapter trait, the built-in HTTP, HTTP/3 and DIMSE adapters, and how to add a new one.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Architecture
 ---
 
@@ -199,6 +199,9 @@ let handle = adapter.start(config, shutdown).await?;
 
 **Configuration Detection**:
 The adapter automatically detects and starts SCP listeners for endpoints with `service = "dicom_scp"`. Legacy `service = "dimse"` is also supported with a deprecation warning.
+
+**Study collection**:
+A `dicom_scp` endpoint with `store_unit = "study"` does not run its pipeline for each C-STORE. The adapter's study collector (`src/adapters/dimse/study_collector.rs`) writes each instance into a study folder and answers the C-STORE. A sweep task, started and stopped with the adapter, runs the pipeline once for each idle study and retries a failed one. The adapter is still the only caller of `PipelineExecutor`, and middleware never sends. See [ADR 0002](../adr/0002-dimse-study-collection.md) and [Endpoints](../configuration/endpoints.md#study-collection-store_unit--study).
 
 ## Implementing a Protocol Adapter
 

@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+mod retrieve_folder;
+use retrieve_folder::retrieve_folder;
+
 fn load_config_from_str(toml: &str) -> Result<Config, ConfigError> {
     let config: Config = toml::from_str(toml).expect("TOML parse error");
     config.validate()?;
@@ -223,14 +226,11 @@ async fn dicom_get_with_dcmqrscp() {
         .expect("missing folder_id");
     assert!(!folder_id.is_empty(), "folder_id should not be empty");
 
-    let folder_path = json
-        .get("folder_path")
-        .and_then(|v| v.as_str())
-        .expect("missing folder_path");
+    let folder_path = retrieve_folder(&json);
     assert!(
-        std::path::Path::new(folder_path).exists(),
-        "folder_path does not exist: {}",
-        folder_path
+        folder_path.exists(),
+        "retrieve folder does not exist: {}",
+        folder_path.display()
     );
 
     let file_count = json
@@ -238,6 +238,37 @@ async fn dicom_get_with_dcmqrscp() {
         .and_then(|v| v.as_u64())
         .expect("missing file_count");
     assert!(file_count > 0, "file_count should be > 0");
+
+    // A C-GET for a study the SCP does not hold ends with Success and no
+    // instances. The backend answers 404 "Study not found" and hands no
+    // folder on, so jmix_builder never tries to package an empty folder
+    // (AURA-2398).
+    let unknown = serde_json::json!({
+        "identifier": {
+            "0020000D": { "vr": "UI", "Value": [ "1.2.3.test.unknown" ] }
+        }
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dicom/get")
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&unknown).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .expect("router handled request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json parse");
+    assert_eq!(
+        json.get("error").and_then(|v| v.as_str()),
+        Some("Study not found")
+    );
 
     let _ = qr_child.kill().await;
 }

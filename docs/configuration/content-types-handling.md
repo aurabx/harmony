@@ -2,7 +2,7 @@
 title: Content Type Security and Error Handling
 description: Security limits, error handling, fallback behaviour, and troubleshooting for content parsing.
 status: active
-updated: 2026-10-24
+updated: 2026-11-22
 type: Configuration
 related:
   - configuration/content-types.md
@@ -71,7 +71,9 @@ Alice,=cmd|'/c calc'!A1
 
 ### Size Limits
 
-All content types respect the `max_body_size` limit. Additional per-format limits:
+Every request body is checked against `max_body_size` before it is parsed. A body over the limit gets 413 Payload Too Large. An endpoint's own `max_body_size` overrides the global value.
+
+The per-format limits below are enforced at their default values only. Values set in `[proxy.content_limits]` are not applied to them yet:
 
 - **CSV**: Row count limit prevents memory exhaustion
 - **XML**: Depth limit prevents stack overflow

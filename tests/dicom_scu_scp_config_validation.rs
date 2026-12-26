@@ -779,3 +779,80 @@ rules = ["anyone"]
         ),
     }
 }
+
+// ── allowed_operations (AURA-2757) ────────────────────────────────────────────
+
+/// A pipeline with one DICOM backend of `service`, with `allowed` written as
+/// the raw TOML value of `allowed_operations`.
+fn allowed_operations_config(service: &str, allowed: &str) -> String {
+    format!(
+        r#"
+        [proxy]
+        id = "test-proxy"
+
+        [network.default]
+        enable_wireguard = false
+        interface = "wg0"
+
+        [network.default.http]
+        bind_address = "127.0.0.1"
+        bind_port = 8080
+
+        [pipelines.test]
+        description = "Test pipeline"
+        networks = ["default"]
+        endpoints = ["test_endpoint"]
+        backends = ["test_backend"]
+        middleware = []
+
+        [endpoints.test_endpoint]
+        service = "http"
+        [endpoints.test_endpoint.options]
+        path_prefix = "/store"
+
+        [backends.test_backend]
+        service = "{service}"
+        [backends.test_backend.options]
+        aet = "REMOTE_PACS"
+        host = "localhost"
+        port = 4242
+        allowed_operations = {allowed}
+
+        [services.http]
+        module = ""
+
+        [services.{service}]
+        module = ""
+    "#
+    )
+}
+
+#[test]
+fn allowed_operations_valid_list_loads() {
+    for service in ["dicom_scu", "dicom_scu_streaming"] {
+        load_config_from_str(&allowed_operations_config(service, r#"["store"]"#))
+            .unwrap_or_else(|e| panic!("{service}: valid list rejected: {e:?}"));
+    }
+}
+
+#[test]
+fn allowed_operations_invalid_value_fails_the_load() {
+    for (service, allowed, expected) in [
+        ("dicom_scu", r#"["stroe"]"#, "unsupported operation 'stroe'"),
+        ("dicom_scu", "[]", "at least one operation"),
+        ("dicom_scu", r#""store""#, "must be an array"),
+        (
+            "dicom_scu_streaming",
+            r#"["move"]"#,
+            "unsupported operation 'move'",
+        ),
+    ] {
+        match load_config_from_str(&allowed_operations_config(service, allowed)) {
+            Err(ConfigError::InvalidBackend { name, reason }) => {
+                assert_eq!(name, "test_backend");
+                assert!(reason.contains(expected), "{service} {allowed}: {reason}");
+            }
+            other => panic!("{service} {allowed}: expected InvalidBackend, got {other:?}"),
+        }
+    }
+}

@@ -2,7 +2,7 @@
 title: Configuration
 description: Reference for the main configuration file, including networks, authentications, reload, and Runbeam Cloud.
 status: active
-updated: 2026-10-25
+updated: 2026-11-22
 type: Configuration
 ---
 
@@ -165,7 +165,7 @@ Harmony reports every bad reference and every invalid definition in one error, o
 
 `[authentications]` can be in the top-level config file or in any pipeline, transform or mesh file. Harmony merges them all. Each key must be defined once. If two files define the same key, the load fails and the error names both files.
 
-Hot reload watches only the main config file and the pipelines folder. A credential changed in a transform or mesh file takes effect at the next reload or restart. See [Hot Configuration Reload](hot-reload.md).
+Hot reload watches only the main config file and the pipelines folder. A credential changed in a transform or mesh file takes effect at the next reload or restart. This is separate from the JOLT spec in a transform file, which applies on the next request that uses it. See [Hot Configuration Reload](hot-reload.md).
 
 ## Network Configuration
 

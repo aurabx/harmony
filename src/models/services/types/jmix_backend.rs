@@ -313,6 +313,88 @@ fn map_backend_uri(uri: &str) -> Result<String, Error> {
     Ok(format!("/{}", uri))
 }
 
+/// The redirect policy for a JMIX request sent with `method`.
+///
+/// A POST uploads a study ZIP, and its headers can hold a credential, so
+/// both stay with the configured upstream whatever the backend's
+/// authentication. Only a 307 or 308 to the same origin is followed. On any
+/// other 3xx the response comes back unfollowed, and the store fails on its
+/// status. A GET follows the backend's usual rules.
+fn redirect_policy_for(
+    method: &str,
+    options: &HashMap<String, Value>,
+) -> reqwest::redirect::Policy {
+    if method.eq_ignore_ascii_case("POST") {
+        crate::models::services::backend_auth::same_origin_upload_redirect_policy()
+    } else {
+        crate::models::services::backend_auth::upstream_redirect_policy(options)
+    }
+}
+
+/// Client settings for a JMIX request sent with `method`.
+fn jmix_client_builder(
+    method: &str,
+    options: &HashMap<String, Value>,
+    timeout: std::time::Duration,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(redirect_policy_for(method, options))
+}
+
+/// The default timeout for a POST, which uploads a whole study.
+const DEFAULT_UPLOAD_TIMEOUT_SECS: u64 = 300;
+/// The default timeout for any other JMIX request.
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// The request timeout: the backend's `timeout_secs`, which the executor
+/// copies into the target metadata, or the default for `method`.
+///
+/// A `timeout_secs` that is not a whole number of seconds above zero fails
+/// the request, so a typo never leaves the default in force unnoticed.
+fn request_timeout(target_details: &TargetDetails) -> Result<std::time::Duration, Error> {
+    let default = if target_details.method.eq_ignore_ascii_case("POST") {
+        DEFAULT_UPLOAD_TIMEOUT_SECS
+    } else {
+        DEFAULT_REQUEST_TIMEOUT_SECS
+    };
+    let secs = match target_details.metadata.get("timeout_secs") {
+        None => default,
+        Some(text) => match text.parse::<u64>() {
+            Ok(secs) if secs > 0 => secs,
+            _ => {
+                return Err(Error::from(format!(
+                    "JMIX backend timeout_secs must be a whole number of seconds above 0, got {:?}",
+                    text
+                )))
+            }
+        },
+    };
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+/// The study package to stream as the body, if this request is a study's
+/// Store.
+///
+/// The executor gives the backend its own copy of the in-process values,
+/// and clears the study folder when middleware rewrote the body. So only
+/// the DIMSE adapter's study run, with its body untouched, reaches here
+/// with a package.
+fn study_package_zip(
+    target_details: &TargetDetails,
+    envelope: &RequestEnvelope<Vec<u8>>,
+) -> Option<std::path::PathBuf> {
+    use crate::models::envelope::command::Operation;
+    let is_store = envelope
+        .command
+        .as_ref()
+        .is_some_and(|c| c.operation == Operation::Store);
+    if !is_store || !target_details.method.eq_ignore_ascii_case("POST") {
+        return None;
+    }
+    envelope.in_process.local_study.as_ref()?.package_zip()
+}
+
 /// HTTP request helper for JmixBackend
 impl JmixBackend {
     /// Make an HTTP request to upstream JMIX server
@@ -322,12 +404,25 @@ impl JmixBackend {
         envelope: &RequestEnvelope<Vec<u8>>,
         options: &HashMap<String, Value>,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>), Error> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(crate::models::services::backend_auth::upstream_redirect_policy(options))
-            .build()
-            .map_err(|e| Error::from(format!("Failed to create HTTP client: {}", e)))?;
+        let client = jmix_client_builder(
+            &target_details.method,
+            options,
+            request_timeout(target_details)?,
+        )
+        .build()
+        .map_err(|e| Error::from(format!("Failed to create HTTP client: {}", e)))?;
+        self.send_jmix_request(&client, target_details, envelope, options)
+            .await
+    }
 
+    /// Send one JMIX request with `client`.
+    async fn send_jmix_request(
+        &self,
+        client: &reqwest::Client,
+        target_details: &TargetDetails,
+        envelope: &RequestEnvelope<Vec<u8>>,
+        options: &HashMap<String, Value>,
+    ) -> Result<(u16, HashMap<String, String>, Vec<u8>), Error> {
         let full_url = target_details.full_url()?;
 
         // Build the request – JMIX only uses GET (query/retrieve) and POST (store)
@@ -359,8 +454,25 @@ impl JmixBackend {
             request_builder = request_builder.header(key, value);
         }
 
-        // Add request body if present (for POST with ZIP uploads)
-        if !envelope.original_data.is_empty() {
+        // A study's package streams from disk, so a large study is never
+        // held in memory. A streamed body cannot be replayed, so a redirect
+        // is not followed and the store fails on the 3xx status.
+        let streamed = study_package_zip(target_details, envelope);
+        if let Some(zip) = &streamed {
+            let file = tokio::fs::File::open(&zip)
+                .await
+                .map_err(|e| Error::from(format!("Failed to open the study package: {}", e)))?;
+            let length = file
+                .metadata()
+                .await
+                .map_err(|e| Error::from(format!("Failed to read the study package size: {}", e)))?
+                .len();
+            request_builder = request_builder
+                .header("content-length", length.to_string())
+                .body(reqwest::Body::wrap_stream(
+                    tokio_util::io::ReaderStream::new(file),
+                ));
+        } else if !envelope.original_data.is_empty() {
             request_builder = request_builder.body(envelope.original_data.clone());
         }
 
@@ -384,6 +496,16 @@ impl JmixBackend {
 
         let status = response.status().as_u16();
         tracing::debug!("JMIX upstream response status: {}", status);
+        if streamed.is_some() && (300..400).contains(&status) {
+            // The URL and the study stay out of this line: it reaches
+            // production logs, and the location can hold anything.
+            tracing::error!(
+                "JMIX backend: the study upload got redirect status {}. A streamed study \
+                 cannot follow a redirect, so the study run fails. Point the backend at \
+                 the final upload URL",
+                status
+            );
+        }
 
         // Extract response headers
         let mut response_headers = HashMap::new();
@@ -639,5 +761,358 @@ mod tests {
         );
         assert!(!text.contains(marker), "search values leaked: {text}");
         assert!(!text.contains("birthdate"), "query string leaked: {text}");
+    }
+
+    // ── Upload redirects ────────────────────────────────────────────────
+    //
+    // A store POSTs a study ZIP. Its body and headers must stay with the
+    // configured upstream, so only a 307 or 308 to the same origin is
+    // followed. Any other redirect comes back as the response, and the
+    // DIMSE adapter fails the store on its 3xx status.
+
+    /// A JMIX store upload of a small body to `base_url` + `/api/jmix`.
+    fn upload_target(base_url: &str) -> TargetDetails {
+        TargetDetails {
+            base_url: base_url.to_string(),
+            method: "POST".to_string(),
+            uri: "/api/jmix".to_string(),
+            ..TargetDetails::default()
+        }
+    }
+
+    fn upload_envelope() -> RequestEnvelope<Vec<u8>> {
+        RequestEnvelope::new(Default::default(), b"zip".to_vec())
+    }
+
+    async fn upload_to(base_url: &str) -> u16 {
+        let (status, _, _) = JmixBackend {}
+            .make_jmix_request(
+                &upload_target(base_url),
+                &upload_envelope(),
+                &HashMap::new(),
+            )
+            .await
+            .expect("the upstream answers");
+        status
+    }
+
+    /// An upstream that counts requests and answers each with `status` and,
+    /// when given, a `location` header.
+    async fn start_upload_upstream(
+        status: axum::http::StatusCode,
+        location: Option<String>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let location = location.clone();
+            async move {
+                let headers: Vec<(&str, String)> =
+                    location.into_iter().map(|l| ("location", l)).collect();
+                (status, axum::response::AppendHeaders(headers))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base_url, hits)
+    }
+
+    async fn serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base_url
+    }
+
+    #[tokio::test]
+    async fn upload_does_not_follow_https_to_http_redirect() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::Ordering;
+
+        // Both rustls providers are linked, so the test chooses the one the
+        // binary installs at startup. Another test may have installed it first.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let (plain_base, plain_hits) = start_upload_upstream(StatusCode::OK, None).await;
+        let location = format!("{}/api/jmix", plain_base);
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+            cert.serialize_pem().unwrap().into_bytes(),
+            cert.serialize_private_key_pem().into_bytes(),
+        )
+        .await
+        .unwrap();
+        let tls_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        let tls_app = axum::Router::new().fallback(move || {
+            let location = location.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [("location", location)]) }
+        });
+        tokio::spawn(async move {
+            axum_server::from_tcp_rustls(tls_listener, tls)
+                .serve(tls_app.into_make_service())
+                .await
+                .unwrap();
+        });
+
+        // The server's certificate is self-signed. Trusting it changes nothing
+        // else in the builder under test.
+        let client =
+            jmix_client_builder("POST", &HashMap::new(), std::time::Duration::from_secs(30))
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap();
+        let (status, _, _) = JmixBackend {}
+            .send_jmix_request(
+                &client,
+                &upload_target(&format!("https://localhost:{}", tls_port)),
+                &upload_envelope(),
+                &HashMap::new(),
+            )
+            .await
+            .expect("the upstream answers");
+
+        assert_eq!(status, 307);
+        assert_eq!(plain_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_does_not_follow_a_redirect_to_another_origin() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::Ordering;
+
+        let (other_origin, other_hits) = start_upload_upstream(StatusCode::OK, None).await;
+        let (redirecting, _) = start_upload_upstream(
+            StatusCode::TEMPORARY_REDIRECT,
+            Some(format!("{}/stolen", other_origin)),
+        )
+        .await;
+
+        assert_eq!(upload_to(&redirecting).await, 307);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_stops_a_same_origin_chain_that_leaves_the_origin() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::Ordering;
+
+        let (other_origin, other_hits) = start_upload_upstream(StatusCode::OK, None).await;
+        let leave = format!("{}/stolen", other_origin);
+        let app = axum::Router::new()
+            .route(
+                "/api/jmix",
+                axum::routing::post(|| async {
+                    (StatusCode::TEMPORARY_REDIRECT, [("location", "/hop")])
+                }),
+            )
+            .route(
+                "/hop",
+                axum::routing::post(move || {
+                    let leave = leave.clone();
+                    async move { (StatusCode::TEMPORARY_REDIRECT, [("location", leave)]) }
+                }),
+            );
+        let base_url = serve(app).await;
+
+        assert_eq!(upload_to(&base_url).await, 307);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_does_not_follow_a_redirect_that_would_drop_the_body() {
+        use axum::http::StatusCode;
+
+        for status in [
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::FOUND,
+            StatusCode::SEE_OTHER,
+        ] {
+            let app = axum::Router::new()
+                .route(
+                    "/api/jmix",
+                    axum::routing::post(move || async move { (status, [("location", "/stored")]) }),
+                )
+                .route("/stored", axum::routing::get(|| async { StatusCode::OK }));
+            let base_url = serve(app).await;
+
+            assert_eq!(upload_to(&base_url).await, status.as_u16());
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_follows_a_redirect_on_the_same_origin() {
+        use axum::http::StatusCode;
+
+        async fn moved() -> impl axum::response::IntoResponse {
+            (StatusCode::TEMPORARY_REDIRECT, [("location", "/stored")])
+        }
+        let app = axum::Router::new()
+            .route("/api/jmix", axum::routing::post(moved))
+            .route("/stored", axum::routing::post(|| async { StatusCode::OK }));
+        let base_url = serve(app).await;
+
+        assert_eq!(upload_to(&base_url).await, 200);
+    }
+
+    // ── Study package streaming and timeouts ────────────────────────────
+
+    /// A claim whose package folder records a finished ZIP holding `bytes`.
+    fn study_with_package(
+        dir: &std::path::Path,
+        bytes: &[u8],
+    ) -> crate::models::envelope::envelope::LocalStudyFolder {
+        use crate::models::envelope::envelope::{LocalStudyFolder, StudyPackage};
+        let study = LocalStudyFolder::new(dir.join("instances"), dir.join("package"));
+        std::fs::create_dir_all(study.package_dir()).unwrap();
+        let zip = dir.join("store").join("p1.zip");
+        std::fs::create_dir_all(zip.parent().unwrap()).unwrap();
+        std::fs::write(&zip, bytes).unwrap();
+        study
+            .write_package(&StudyPackage {
+                jmix_id: "p1".to_string(),
+                study_uid: String::new(),
+                zip: Some(zip),
+                indexed: true,
+            })
+            .unwrap();
+        study
+    }
+
+    #[tokio::test]
+    async fn a_study_store_streams_the_package_file() {
+        use crate::models::envelope::command::{Command, Operation};
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let app = axum::Router::new().route(
+            "/api/jmix",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().extend_from_slice(&body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let base_url = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let zip: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut envelope =
+            RequestEnvelope::new(Default::default(), br#"{"store_unit":"study"}"#.to_vec());
+        envelope.command = Some(Command::new(Operation::Store));
+        envelope.in_process.local_study = Some(study_with_package(dir.path(), &zip));
+
+        let (status, _, _) = JmixBackend {}
+            .make_jmix_request(&upload_target(&base_url), &envelope, &HashMap::new())
+            .await
+            .expect("sent");
+
+        assert_eq!(status, 200);
+        assert_eq!(
+            *received.lock().unwrap(),
+            zip,
+            "the file bytes, not the JSON body"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_requests_send_the_envelope_body() {
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let app = axum::Router::new().route(
+            "/api/jmix",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().extend_from_slice(&body);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let base_url = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        // A study folder without a Store command is not a study upload.
+        let mut envelope = upload_envelope();
+        envelope.in_process.local_study = Some(study_with_package(dir.path(), b"zip-bytes"));
+
+        JmixBackend {}
+            .make_jmix_request(&upload_target(&base_url), &envelope, &HashMap::new())
+            .await
+            .expect("sent");
+
+        assert_eq!(*received.lock().unwrap(), b"zip");
+    }
+
+    #[test]
+    fn request_timeout_reads_timeout_secs_or_the_method_default() {
+        let mut target = upload_target("http://127.0.0.1:1");
+        assert_eq!(request_timeout(&target).unwrap().as_secs(), 300);
+        target.method = "GET".to_string();
+        assert_eq!(request_timeout(&target).unwrap().as_secs(), 30);
+        target
+            .metadata
+            .insert("timeout_secs".to_string(), "45".to_string());
+        assert_eq!(request_timeout(&target).unwrap().as_secs(), 45);
+        target
+            .metadata
+            .insert("timeout_secs".to_string(), "0".to_string());
+        assert!(request_timeout(&target).is_err());
+    }
+
+    /// A streamed study upload cannot follow a redirect. The 3xx comes back
+    /// and one ERROR names its status. `study_run_outcome` fails the run on
+    /// it (see `study_run_outcome_keeps_other_failures_for_a_retry`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_streamed_study_upload_fails_on_a_redirect() {
+        use crate::models::envelope::command::{Command, Operation};
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = followed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/jmix",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [("location", "/stored?study=1.2.826.0.1.424242")],
+                    )
+                }),
+            )
+            .route(
+                "/stored",
+                axum::routing::post(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { axum::http::StatusCode::OK }
+                }),
+            );
+        let base_url = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut envelope = RequestEnvelope::new(Default::default(), b"{}".to_vec());
+        envelope.command = Some(Command::new(Operation::Store));
+        envelope.in_process.local_study = Some(study_with_package(dir.path(), b"zip"));
+        let (log, _guard) = crate::logging::test_capture::capture_debug();
+
+        let (status, _, _) = JmixBackend {}
+            .make_jmix_request(&upload_target(&base_url), &envelope, &HashMap::new())
+            .await
+            .expect("the upstream answers");
+
+        assert_eq!(status, 307);
+        assert_eq!(followed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let text = log.contents();
+        assert_eq!(
+            text.matches("the study upload got redirect status 307")
+                .count(),
+            1,
+            "log: {text}"
+        );
+        assert!(!text.contains("424242"), "log: {text}");
+        assert!(!text.contains("study="), "log: {text}");
     }
 }

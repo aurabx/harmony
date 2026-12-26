@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+mod retrieve_folder;
+use retrieve_folder::retrieve_folder;
+
 fn load_config_from_str(toml: &str) -> Result<Config, ConfigError> {
     let config: Config = toml::from_str(toml).expect("TOML parse error");
     config.validate()?;
@@ -243,14 +246,10 @@ async fn dicom_move_persistent_relocates_into_per_move_dir() {
         serde_json::to_string_pretty(&json).unwrap()
     );
 
-    // Extract folder_path and validate contents
-    let folder_path = json
-        .get("folder_path")
-        .and_then(|v| v.as_str())
-        .map(|s| PathBuf::from(s))
-        .expect("folder_path present");
+    // Find the retrieve folder and validate contents
+    let folder_path = retrieve_folder(&json);
 
-    assert!(folder_path.exists(), "folder_path should exist");
+    assert!(folder_path.exists(), "retrieve folder should exist");
 
     // Verify at least one .dcm file exists in the per-move directory
     let mut dcm_count = 0usize;
