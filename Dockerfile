@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
-# debian:trixie-slim index as of 2026-12-11. Official Hub snapshots lag
-# Debian security uploads (this digest is dated 2026-11-23), so upgrade
+# debian:trixie-slim index as of 2026-12-28. Official Hub snapshots lag
+# Debian security uploads (this digest is dated 2026-12-21), so upgrade
 # packages after the pin. Rebuild/publish the image after merge.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 WORKDIR /app
 RUN apt-get update \
